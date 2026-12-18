@@ -8,18 +8,202 @@
 
 const { prisma } = require('../config/database');
 const { runExclusive } = require('../utils/mutex');
+const {
+  PROCESS_PARAM_DEFINITIONS,
+  formatProcessDataRecord,
+} = require('../utils/processParams');
 
 /**
  * 工单状态流转规则（状态机）
  * key: 当前状态, value: 允许流转的目标状态列表
+ *
+ * 主流程：pending → dispatched → in_progress → inspecting → completed
+ * 异常处理：inspecting/in_progress 检验不合格 → quarantined（隔离评审）
+ *          → in_progress（批准返工，重新走工序执行与检验）/ closed（报废关闭）
+ * 兼容保留：pending → in_progress 直接开工（仍执行开工准备检查）、
+ *          in_progress → completed 直接完工（仍校验检验确认结果）
  */
 const STATUS_TRANSITIONS = {
-  pending: ['in_progress', 'closed'],
-  in_progress: ['paused', 'completed', 'closed'],
+  pending: ['dispatched', 'in_progress', 'closed'],
+  dispatched: ['in_progress', 'closed'],
+  in_progress: ['paused', 'inspecting', 'completed', 'closed'],
   paused: ['in_progress', 'closed'],
+  inspecting: ['completed', 'in_progress', 'quarantined', 'closed'],
+  quarantined: ['in_progress', 'inspecting', 'closed'],
   completed: ['closed'],
   closed: [],
 };
+
+/** 检验合格/让步后允许完工的检验结果 */
+const QUALIFIED_RESULTS = ['pass', 'concession'];
+
+/**
+ * 构造带 HTTP 状态码的业务异常
+ * @param {string} message - 错误信息
+ * @param {number} statusCode - HTTP 状态码
+ * @returns {Error}
+ */
+function createBusinessError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
+
+/**
+ * 数值安全转换（兼容 Prisma Decimal / number / string）
+ * @param {*} value - 待转换值
+ * @returns {number}
+ */
+function toNumber(value) {
+  if (value === null || value === undefined) return 0;
+  return Number(typeof value === 'object' && typeof value.toString === 'function' ? value.toString() : value);
+}
+
+/**
+ * 开工准备检查（物料 · 工艺 · 设备状态）
+ * 口径：存在启用 BOM 时按「BOM 单耗 × 计划数量」校验物料库存；
+ *      无 BOM 时仅提示不拦截（兼容未维护 BOM 的工单）；
+ *      已派工设备处于故障/停机状态时拦截开工。
+ * @param {object} order - 工单
+ * @param {number|null} equipmentId - 派工设备 ID
+ * @returns {Promise<{ok: boolean, errors: string[], warnings: string[]}>}
+ */
+async function evaluateStartReadiness(order, equipmentId) {
+  const errors = [];
+  const warnings = [];
+
+  // 物料 / 工艺（BOM）
+  const bom = await prisma.bOM.findFirst({
+    where: { productCode: order.productCode, status: true },
+    orderBy: { id: 'desc' },
+    include: {
+      items: {
+        include: {
+          material: { include: { inventory: true } },
+        },
+      },
+    },
+  });
+
+  if (!bom) {
+    const anyBom = await prisma.bOM.findFirst({
+      where: { productCode: order.productCode },
+    });
+    if (anyBom) {
+      errors.push(`工艺/BOM 未启用：产品「${order.productCode}」的 BOM 均为停用状态`);
+    } else {
+      warnings.push('未配置 BOM，跳过物料库存校验');
+    }
+  } else {
+    for (const item of bom.items) {
+      const required = toNumber(item.quantity) * order.quantity;
+      const available = item.material?.inventory
+        ? toNumber(item.material.inventory.quantity)
+        : 0;
+      if (available < required) {
+        errors.push(
+          `物料「${item.material?.name || item.materialId}」库存不足：需求 ${required}，可用 ${available}`,
+        );
+      }
+    }
+  }
+
+  // 设备状态
+  if (equipmentId) {
+    const equipment = await prisma.equipment.findUnique({
+      where: { id: equipmentId },
+    });
+    if (!equipment) {
+      errors.push('派工设备不存在');
+    } else if (equipment.status === 'fault' || equipment.status === 'stopped') {
+      errors.push(
+        `设备「${equipment.name}」当前${equipment.status === 'fault' ? '故障' : '停机'}，无法开工`,
+      );
+    }
+  } else {
+    warnings.push('未指定派工设备');
+  }
+
+  return { ok: errors.length === 0, errors, warnings };
+}
+
+/**
+ * 校验任务派工信息（班组 · 工位 · 设备）
+ * @param {object} existing - 现有工单
+ * @param {object} options - 本次派工入参（team/workstation/equipmentId）
+ * @returns {Promise<{team: string, workstation: string, equipmentId: number}>}
+ */
+async function resolveDispatchFields(existing, options) {
+  const team =
+    options.team !== undefined ? String(options.team).trim() : existing.team;
+  const workstation =
+    options.workstation !== undefined
+      ? String(options.workstation).trim()
+      : existing.workstation;
+  const rawEquipment =
+    options.equipmentId !== undefined
+      ? options.equipmentId
+      : existing.equipmentId;
+  const equipmentId =
+    rawEquipment === null || rawEquipment === undefined || rawEquipment === ''
+      ? null
+      : Number(rawEquipment);
+
+  if (!team) {
+    throw createBusinessError('请填写派工班组', 400);
+  }
+  if (!workstation) {
+    throw createBusinessError('请填写派工工位', 400);
+  }
+  if (!equipmentId || !Number.isInteger(equipmentId) || equipmentId <= 0) {
+    throw createBusinessError('请选择派工设备', 400);
+  }
+
+  const equipment = await prisma.equipment.findUnique({
+    where: { id: equipmentId },
+  });
+  if (!equipment) {
+    throw createBusinessError('派工设备不存在', 404);
+  }
+  if (equipment.status === 'fault' || equipment.status === 'stopped') {
+    throw createBusinessError(
+      `设备「${equipment.name}」当前${equipment.status === 'fault' ? '故障' : '停机'}，无法派工`,
+      400,
+    );
+  }
+
+  return { team, workstation, equipmentId };
+}
+
+/**
+ * 校验检验确认结果是否允许完工
+ * 规则：必须存在检验记录，且最新检验为合格/让步接收；
+ *      或最新检验不合格但已有让步接收处理的不良品记录。
+ * @param {number} workOrderId - 工单 ID
+ * @returns {Promise<void>}
+ */
+async function assertQualityConfirmed(workOrderId) {
+  const latestInspection = await prisma.qualityInspection.findFirst({
+    where: { workOrderId },
+    orderBy: [{ inspectionTime: 'desc' }, { id: 'desc' }],
+  });
+  if (!latestInspection) {
+    throw createBusinessError('尚无检验确认记录，请先完成检验确认后再合格完工', 400);
+  }
+  if (QUALIFIED_RESULTS.includes(latestInspection.result)) {
+    return;
+  }
+  const concessionDefect = await prisma.defectRecord.findFirst({
+    where: { workOrderId, handlingMethod: 'concession' },
+  });
+  if (latestInspection.result === 'fail' && concessionDefect) {
+    return;
+  }
+  throw createBusinessError(
+    '最新检验结果为不合格，需完成隔离评审（返工并重新检验，或办理让步接收/报废）后再确认完工',
+    400,
+  );
+}
 
 /**
  * 生成工单编号：WO-YYYYMMDD-XXX
@@ -104,6 +288,9 @@ async function getWorkOrders(page, pageSize, keyword, status, priority) {
         workshop: {
           select: { id: true, name: true, code: true },
         },
+        equipment: {
+          select: { id: true, code: true, name: true, status: true },
+        },
       },
     }),
     prisma.workOrder.count({ where }),
@@ -134,6 +321,9 @@ async function getWorkOrderById(id) {
       workshop: {
         select: { id: true, name: true, code: true },
       },
+      equipment: {
+        select: { id: true, code: true, name: true, status: true },
+      },
       reports: {
         include: {
           operator: {
@@ -150,6 +340,15 @@ async function getWorkOrderById(id) {
         },
         orderBy: { changedAt: 'desc' },
       },
+      // 工艺数据采集记录（按设备 + 采集时间自动关联到本工单）
+      processData: {
+        include: {
+          equipment: {
+            select: { id: true, code: true, name: true, status: true },
+          },
+        },
+        orderBy: [{ collectedAt: 'asc' }, { id: 'asc' }],
+      },
     },
   });
 
@@ -165,7 +364,16 @@ async function getWorkOrderById(id) {
       ? Math.round((order.completedQty / order.quantity) * 1000) / 10
       : 0;
 
-  return { ...order, progress };
+  // 工艺数据参数 JSON 解析为对象，供工单详情页直接展示
+  const processData = (order.processData || []).map(formatProcessDataRecord);
+
+  return {
+    ...order,
+    processData,
+    processDataCount: processData.length,
+    processParamDefinitions: PROCESS_PARAM_DEFINITIONS,
+    progress,
+  };
 }
 
 /**
@@ -233,18 +441,7 @@ async function updateWorkOrder(id, data) {
       throw error;
     }
 
-    // 计划数量不得小于「已完成 + 不良」的累计数量，否则进度会超过 100%
-    if (data.quantity !== undefined) {
-      const reported = existing.completedQty + existing.defectQty;
-      if (data.quantity < reported) {
-        const error = new Error(
-          `计划数量不能小于已报数量（已完成 ${existing.completedQty} + 不良 ${existing.defectQty} = ${reported}）`,
-        );
-        error.statusCode = 400;
-        throw error;
-      }
-    }
-
+    // 计划数量可小于已报数量：允许超计划生产，完成数量按实际累计不截断
     const updateData = {};
     if (data.productName !== undefined) updateData.productName = data.productName;
     if (data.productCode !== undefined) updateData.productCode = data.productCode;
@@ -284,10 +481,11 @@ async function deleteWorkOrder(id) {
  * @param {string} toStatus - 目标状态
  * @param {number} operatorId - 操作人 ID
  * @param {string} remark - 备注
+ * @param {object} [options] - 附加参数（派工：team / workstation / equipmentId）
  * @returns {Promise<object>} 更新后的工单
- * @throws {Error} 工单不存在 / 不允许的状态流转
+ * @throws {Error} 工单不存在 / 不允许的状态流转 / 业务校验未通过
  */
-async function transitionStatus(id, toStatus, operatorId, remark) {
+async function transitionStatus(id, toStatus, operatorId, remark, options = {}) {
   return runExclusive(`work-order:${id}`, async () => {
     const existing = await prisma.workOrder.findUnique({ where: { id } });
     if (!existing) {
@@ -308,18 +506,72 @@ async function transitionStatus(id, toStatus, operatorId, remark) {
       throw error;
     }
 
-    // 事务：条件更新（CAS）+ 记录日志
-    return prisma.$transaction(async (tx) => {
-      const updateData = { status: toStatus };
+    const updateData = { status: toStatus };
+    let logRemark = remark || '';
 
-      // 状态流转时自动更新时间字段
-      if (fromStatus === 'pending' && toStatus === 'in_progress') {
+    // 任务派工：校验并写入班组 / 工位 / 设备
+    if (toStatus === 'dispatched') {
+      const dispatch = await resolveDispatchFields(existing, options || {});
+      updateData.team = dispatch.team;
+      updateData.workstation = dispatch.workstation;
+      updateData.equipmentId = dispatch.equipmentId;
+    }
+
+    // 开工准备 / 返工回工序执行
+    if (toStatus === 'in_progress') {
+      const firstStart = fromStatus === 'pending' || fromStatus === 'dispatched';
+      if (firstStart) {
+        const readiness = await evaluateStartReadiness(
+          existing,
+          existing.equipmentId,
+        );
+        if (!readiness.ok) {
+          throw createBusinessError(
+            `开工准备检查未通过：${readiness.errors.join('；')}`,
+            400,
+          );
+        }
+        updateData.preparedAt = new Date();
+        if (!existing.actualStart) updateData.actualStart = new Date();
+        const prepRemark = [
+          '开工准备检查通过（物料/工艺/设备）',
+          readiness.warnings.length > 0
+            ? `提示：${readiness.warnings.join('；')}`
+            : '',
+          remark || '',
+        ]
+          .filter(Boolean)
+          .join('；');
+        logRemark = prepRemark;
+      } else if (fromStatus === 'inspecting' || fromStatus === 'quarantined') {
+        // 检验不合格退回返工：回到工序执行，返工次数 +1
+        updateData.reworkCount = { increment: 1 };
+        logRemark = ['批准返工，退回工序执行', remark || '']
+          .filter(Boolean)
+          .join('；');
+      } else if (!existing.actualStart) {
         updateData.actualStart = new Date();
       }
-      if (toStatus === 'completed') {
-        updateData.actualEnd = new Date();
-      }
+    }
 
+    // 检验确认：提交检验
+    if (toStatus === 'inspecting' && !logRemark) {
+      logRemark = '提交检验确认';
+    }
+
+    // 合格完工：必须已有合格的检验确认结果
+    if (toStatus === 'completed') {
+      await assertQualityConfirmed(id);
+      updateData.actualEnd = new Date();
+    }
+
+    // 隔离评审终端：报废关闭
+    if (toStatus === 'closed' && fromStatus === 'quarantined' && !logRemark) {
+      logRemark = '隔离评审决定报废/关闭工单';
+    }
+
+    // 事务：条件更新（CAS）+ 记录日志
+    const updatedOrder = await prisma.$transaction(async (tx) => {
       // CAS：仅当状态仍为读取时的值时更新，防止并发重复流转
       const updated = await tx.workOrder.updateMany({
         where: { id, status: fromStatus },
@@ -337,12 +589,27 @@ async function transitionStatus(id, toStatus, operatorId, remark) {
           fromStatus,
           toStatus,
           operatorId: operatorId || null,
-          remark: remark || '',
+          remark: logRemark,
         },
       });
 
       return tx.workOrder.findUnique({ where: { id } });
     });
+
+    // 工单完工：回填该工单设备与执行时段内尚未关联工单的工艺采集数据
+    if (toStatus === 'completed' && updatedOrder) {
+      try {
+        // 延迟加载，避免与工艺数据服务形成循环依赖
+        const {
+          linkUnlinkedProcessDataForWorkOrder,
+        } = require('./processData.service');
+        await linkUnlinkedProcessDataForWorkOrder(updatedOrder);
+      } catch (error) {
+        console.error('[工艺数据] 工单完工回填采集数据失败:', error.message);
+      }
+    }
+
+    return updatedOrder;
   });
 }
 
@@ -351,9 +618,9 @@ async function transitionStatus(id, toStatus, operatorId, remark) {
  *
  * 关键约束（P0 修复）：
  *  ① 幂等：传入 requestId 时，同一 requestId 的重试只落一条记录（唯一约束兜底）；
- *  ② 上限：本次「完成 + 不良」不得超过工单剩余可报数量，杜绝进度 > 100%；
+ *  ② 超计划：允许报工数量超过计划数量，多完成部分照常累计，不做截断；
  *  ③ 状态：仅进行中的工单可报工，且事务内用 CAS 复核状态，防止并发下写入已完工单；
- *  ④ 串行：同一工单的报工在进程内串行，保证「读取余量 + 写入」原子。
+ *  ④ 串行：同一工单的报工在进程内串行，保证并发累加不丢失。
  *
  * @param {number} workOrderId - 工单 ID
  * @param {number} completedQty - 本次完成数量
@@ -362,7 +629,7 @@ async function transitionStatus(id, toStatus, operatorId, remark) {
  * @param {string} remark - 备注
  * @param {string} [requestId] - 客户端幂等键（可选）
  * @returns {Promise<object>} 报工记录
- * @throws {Error} 工单不存在 / 状态不允许 / 数量超限 / 数量全为 0
+ * @throws {Error} 工单不存在 / 状态不允许 / 数量全为 0
  */
 async function createReport(
   workOrderId,
@@ -408,20 +675,10 @@ async function createReport(
       throw error;
     }
 
-    // ② 数量边界：完成与不良不能同时为 0，且不得超过剩余可报数量
+    // ② 数量边界：完成与不良不能同时为 0（允许超过计划数量，超出部分照常累计）
     const totalQty = completedQty + defectQty;
     if (totalQty <= 0) {
       const error = new Error('完成数量与不良数量不能同时为 0');
-      error.statusCode = 400;
-      throw error;
-    }
-
-    const reported = order.completedQty + order.defectQty;
-    const remaining = order.quantity - reported;
-    if (totalQty > remaining) {
-      const error = new Error(
-        `报工数量超出剩余可报数量：本次 ${totalQty}，剩余 ${remaining > 0 ? remaining : 0}（计划 ${order.quantity}，已报 ${reported}）`,
-      );
       error.statusCode = 400;
       throw error;
     }
@@ -442,7 +699,7 @@ async function createReport(
           throw error;
         }
 
-        return tx.productionReport.create({
+        const created = await tx.productionReport.create({
           data: {
             workOrderId,
             completedQty,
@@ -457,6 +714,23 @@ async function createReport(
             },
           },
         });
+
+        // 报工不良数量自动登记不良品记录（待隔离与评审：返工 / 报废 / 让步）
+        if (defectQty > 0) {
+          await tx.defectRecord.create({
+            data: {
+              workOrderId,
+              equipmentId: order.equipmentId || null,
+              defectType: '报工不良',
+              defectReason: remark || '生产报工登记的不良品',
+              quantity: defectQty,
+              handlingMethod: null,
+              remark: remark || '',
+            },
+          });
+        }
+
+        return created;
       });
     } catch (error) {
       // 并发下唯一约束兜底：若同 requestId 已被其他请求写入，返回已有记录（幂等）

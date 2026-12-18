@@ -15,13 +15,14 @@ import {
   Divider,
   App,
   Spin,
+  Alert,
 } from 'antd';
 import { MinusCircleOutlined, PlusOutlined } from '@ant-design/icons';
 import type { InspectionResult } from '@/types';
 import { createInspection, type CreateInspectionRequest } from '@/api/quality.api';
 import { getWorkOrders, type WorkOrderListItem } from '@/api/production.api';
 import { useAuthStore } from '@/stores/authStore';
-import { DEFAULT_PAGE_SIZE } from '@/utils/constants';
+import { DEFAULT_PAGE_SIZE, WORK_ORDER_STATUS_MAP } from '@/utils/constants';
 
 const { TextArea } = Input;
 
@@ -58,10 +59,17 @@ interface InspectionFormProps {
   visible: boolean;
   onClose: () => void;
   onSuccess: () => void;
+  /** 由工单详情跳转时预选的工单 ID */
+  initialWorkOrderId?: number;
 }
 
 /** 检验录入弹窗组件 */
-function InspectionForm({ visible, onClose, onSuccess }: InspectionFormProps) {
+function InspectionForm({
+  visible,
+  onClose,
+  onSuccess,
+  initialWorkOrderId,
+}: InspectionFormProps) {
   const { message } = App.useApp();
   const [form] = Form.useForm<InspectionFormData>();
   const hasPermission = useAuthStore((s) => s.hasPermission);
@@ -74,6 +82,9 @@ function InspectionForm({ visible, onClose, onSuccess }: InspectionFormProps) {
   useEffect(() => {
     if (visible) {
       form.resetFields();
+      if (initialWorkOrderId) {
+        form.setFieldsValue({ workOrderId: initialWorkOrderId });
+      }
       // 加载工单列表（取前100条）
       setLoadingOrders(true);
       getWorkOrders({ page: 1, pageSize: DEFAULT_PAGE_SIZE * 5 })
@@ -83,7 +94,7 @@ function InspectionForm({ visible, onClose, onSuccess }: InspectionFormProps) {
         })
         .finally(() => setLoadingOrders(false));
     }
-  }, [visible, form, message]);
+  }, [visible, form, message, initialWorkOrderId]);
 
   /** 提交检验 */
   const handleSubmit = async () => {
@@ -111,9 +122,11 @@ function InspectionForm({ visible, onClose, onSuccess }: InspectionFormProps) {
     }
   };
 
-  /** 工单选项 */
+  /** 工单选项（展示当前状态，便于识别待检验工单） */
   const workOrderOptions = workOrders.map((wo) => ({
-    label: `${wo.orderNo} - ${wo.productName}`,
+    label: `${wo.orderNo} - ${wo.productName}（${
+      WORK_ORDER_STATUS_MAP[wo.status]?.label ?? wo.status
+    }）`,
     value: wo.id,
   }));
 
@@ -134,6 +147,12 @@ function InspectionForm({ visible, onClose, onSuccess }: InspectionFormProps) {
         layout="vertical"
         initialValues={{ inspectionType: 'process' }}
       >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="判定为不合格时，关联工单将自动进入「隔离评审」，需在不良品管理中确定返工/报废/让步处理方式"
+        />
         <Form.Item
           label="关联工单"
           name="workOrderId"

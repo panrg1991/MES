@@ -51,19 +51,25 @@ import WorkOrderForm from './WorkOrderForm';
 
 /** 状态流转目标状态的按钮标签 */
 const TRANSITION_LABELS: Record<WorkOrderStatus, string> = {
-  pending: '开始',
-  in_progress: '继续',
+  pending: '待派工',
+  dispatched: '派工',
+  in_progress: '开始生产/返工',
+  inspecting: '提交检验',
+  quarantined: '隔离评审',
   paused: '暂停',
-  completed: '完成',
+  completed: '合格完工',
   closed: '关闭',
 };
 
 /** 状态筛选选项 */
 const STATUS_OPTIONS = [
-  { label: '待开始', value: 'pending' },
-  { label: '进行中', value: 'in_progress' },
+  { label: '待派工', value: 'pending' },
+  { label: '已派工', value: 'dispatched' },
+  { label: '工序执行', value: 'in_progress' },
+  { label: '待检验', value: 'inspecting' },
+  { label: '隔离评审', value: 'quarantined' },
   { label: '已暂停', value: 'paused' },
-  { label: '已完成', value: 'completed' },
+  { label: '合格完工', value: 'completed' },
   { label: '已关闭', value: 'closed' },
 ];
 
@@ -154,27 +160,29 @@ function WorkOrderList() {
     setFormVisible(true);
   };
 
-  /** 获取状态流转菜单项 */
+  /** 获取状态流转菜单项（派工需填写班组/工位/设备，请到详情页操作） */
   const getTransitionItems = (record: WorkOrderListItem) => {
     const allowed = WORK_ORDER_STATUS_TRANSITIONS[record.status] || [];
-    return allowed.map((target) => ({
-      key: target,
-      label: (
-        <Popconfirm
-          title="确认操作"
-          description={`确定将工单状态变更为「${
-            getWorkOrderStatusInfo(target).label
-          }」吗？`}
-          onConfirm={() =>
-            transitionMutation.mutate({ id: record.id, toStatus: target })
-          }
-          okText="确定"
-          cancelText="取消"
-        >
-          <span>{TRANSITION_LABELS[target]}</span>
-        </Popconfirm>
-      ),
-    }));
+    return allowed
+      .filter((target) => target !== 'dispatched')
+      .map((target) => ({
+        key: target,
+        label: (
+          <Popconfirm
+            title="确认操作"
+            description={`确定将工单状态变更为「${
+              getWorkOrderStatusInfo(target).label
+            }」吗？`}
+            onConfirm={() =>
+              transitionMutation.mutate({ id: record.id, toStatus: target })
+            }
+            okText="确定"
+            cancelText="取消"
+          >
+            <span>{TRANSITION_LABELS[target]}</span>
+          </Popconfirm>
+        ),
+      }));
   };
 
   // ==================== 表格列定义 ====================

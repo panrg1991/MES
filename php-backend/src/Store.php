@@ -6,6 +6,15 @@
 
 class Store
 {
+    /** 限流计数键上限 */
+    const MAX_RATE_KEYS = 5000;
+
+    /** 登录失败账号键上限 */
+    const MAX_LOGIN_KEYS = 2000;
+
+    /** 登录失败统计窗口（秒，与 Auth::FAILURE_WINDOW 保持一致） */
+    const LOGIN_FAILURE_WINDOW = 900;
+
     /**
      * 对状态文件做一次原子读改写
      * @param callable $callback 形如 function (array &$data) { ... return $result; }
@@ -15,7 +24,7 @@ class Store
     {
         $dir = Config::$baseDir . '/runtime';
         if (!is_dir($dir)) {
-            @mkdir($dir, 0777, true);
+            @mkdir($dir, 0750, true);
         }
         $file = $dir . '/state.json';
         $handle = @fopen($file, 'c+');
@@ -28,6 +37,7 @@ class Store
         if (!is_array($data)) {
             $data = array();
         }
+        self::prune($data);
         $result = call_user_func_array($callback, array(&$data));
         rewind($handle);
         ftruncate($handle, 0);
@@ -36,6 +46,69 @@ class Store
         flock($handle, LOCK_UN);
         fclose($handle);
         return $result;
+    }
+
+    /**
+     * 清理过期状态并限制键数量，防止长期运行/大量随机 IP、用户名导致 state.json 无限增长
+     * @param array<string,mixed> $data 状态数据
+     * @return void
+     */
+    private static function prune(&$data)
+    {
+        $now = time();
+
+        if (isset($data['rate']) && is_array($data['rate'])) {
+            foreach ($data['rate'] as $key => $entry) {
+                if (!is_array($entry) || !isset($entry['reset']) || (int) $entry['reset'] <= $now) {
+                    unset($data['rate'][$key]);
+                }
+            }
+            if (count($data['rate']) > self::MAX_RATE_KEYS) {
+                uasort($data['rate'], function ($a, $b) {
+                    return ((int) $a['reset']) <=> ((int) $b['reset']);
+                });
+                $data['rate'] = array_slice(
+                    $data['rate'],
+                    -self::MAX_RATE_KEYS,
+                    null,
+                    true
+                );
+            }
+        }
+
+        if (isset($data['login']) && is_array($data['login'])) {
+            foreach ($data['login'] as $key => $state) {
+                if (!is_array($state)) {
+                    unset($data['login'][$key]);
+                    continue;
+                }
+                $lockedUntil = isset($state['lockedUntil']) ? (int) $state['lockedUntil'] : 0;
+                $firstAt = isset($state['firstAt']) ? (int) $state['firstAt'] : 0;
+                if ($lockedUntil <= $now
+                    && ($firstAt <= 0 || $now - $firstAt > self::LOGIN_FAILURE_WINDOW)) {
+                    unset($data['login'][$key]);
+                }
+            }
+            if (count($data['login']) > self::MAX_LOGIN_KEYS) {
+                uasort($data['login'], function ($a, $b) {
+                    $aTime = max(
+                        isset($a['firstAt']) ? (int) $a['firstAt'] : 0,
+                        isset($a['lockedUntil']) ? (int) $a['lockedUntil'] : 0
+                    );
+                    $bTime = max(
+                        isset($b['firstAt']) ? (int) $b['firstAt'] : 0,
+                        isset($b['lockedUntil']) ? (int) $b['lockedUntil'] : 0
+                    );
+                    return $aTime <=> $bTime;
+                });
+                $data['login'] = array_slice(
+                    $data['login'],
+                    -self::MAX_LOGIN_KEYS,
+                    null,
+                    true
+                );
+            }
+        }
     }
 }
 

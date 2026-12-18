@@ -25,10 +25,13 @@ export const WORK_ORDER_STATUS_MAP: Record<
   WorkOrderStatus,
   { label: string; color: string }
 > = {
-  pending: { label: '待开始', color: 'default' },
-  in_progress: { label: '进行中', color: 'processing' },
+  pending: { label: '待派工', color: 'default' },
+  dispatched: { label: '已派工', color: 'blue' },
+  in_progress: { label: '工序执行', color: 'processing' },
+  inspecting: { label: '待检验', color: 'cyan' },
+  quarantined: { label: '隔离评审', color: 'warning' },
   paused: { label: '已暂停', color: 'warning' },
-  completed: { label: '已完成', color: 'success' },
+  completed: { label: '合格完工', color: 'success' },
   closed: { label: '已关闭', color: 'default' },
 };
 
@@ -95,11 +98,14 @@ export const MATERIAL_TYPE_MAP: Record<
 
 // ==================== 工单状态流转规则 ====================
 
-/** 工单状态流转允许的目标状态映射（状态机） */
+/** 工单状态流转允许的目标状态映射（状态机，与后端一致） */
 export const WORK_ORDER_STATUS_TRANSITIONS: Record<WorkOrderStatus, WorkOrderStatus[]> = {
-  pending: ['in_progress', 'closed'],
-  in_progress: ['paused', 'completed', 'closed'],
+  pending: ['dispatched', 'in_progress', 'closed'],
+  dispatched: ['in_progress', 'closed'],
+  in_progress: ['paused', 'inspecting', 'completed', 'closed'],
   paused: ['in_progress', 'closed'],
+  inspecting: ['completed', 'in_progress', 'quarantined', 'closed'],
+  quarantined: ['in_progress', 'inspecting', 'closed'],
   completed: ['closed'],
   closed: [],
 };

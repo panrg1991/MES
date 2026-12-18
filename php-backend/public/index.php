@@ -39,12 +39,18 @@ require $baseDir . '/src/Controllers/ReportController.php';
 
 Config::load($baseDir);
 
-// PHP 内置服务器：直接放行静态文件
+// PHP 内置服务器：仅放行 public 目录内非 PHP 静态文件，防止路径穿越
 if (PHP_SAPI === 'cli-server') {
     $path = parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH);
-    $file = __DIR__ . $path;
-    if ($path !== '/' && is_file($file)) {
-        return false;
+    if (is_string($path) && $path !== '/') {
+        $docRoot = realpath(__DIR__);
+        $realFile = realpath(__DIR__ . $path);
+        if ($docRoot !== false && $realFile !== false
+            && strpos($realFile, $docRoot . DIRECTORY_SEPARATOR) === 0
+            && is_file($realFile)
+            && strtolower(pathinfo($realFile, PATHINFO_EXTENSION)) !== 'php') {
+            return false;
+        }
     }
 }
 
@@ -81,22 +87,29 @@ Router::open('GET', '/api/health', function () {
     }
     $startedAt = (int) @file_get_contents($startFile);
     $uptime = $startedAt > 0 ? max(0, time() - $startedAt) : 0;
+    $isProduction = strtolower(trim((string) Config::nodeEnv())) === 'production';
+    $service = array(
+        'name' => 'mes-management-backend-php',
+        'version' => Config::version(),
+        'env' => Config::nodeEnv(),
+    );
+    if (!$isProduction) {
+        $service['node'] = 'PHP ' . PHP_VERSION;
+    }
 
     Http::json($healthy ? 200 : 503, array(
         'status' => $healthy ? 'ok' : 'degraded',
         'timestamp' => gmdate('Y-m-d\TH:i:s\Z'),
         'uptime' => $uptime,
-        'service' => array(
-            'name' => 'mes-management-backend-php',
-            'version' => Config::version(),
-            'env' => Config::nodeEnv(),
-            'node' => 'PHP ' . PHP_VERSION,
-        ),
+        'service' => $service,
         'database' => array(
             'type' => Config::dbType(),
             'connected' => $dbHealth['connected'],
             'latencyMs' => $dbHealth['latencyMs'],
-            'error' => $dbHealth['error'],
+            // 生产环境隐藏数据库连接错误细节（可能包含主机/账号/路径）
+            'error' => ($isProduction && $dbHealth['error'] !== null)
+                ? '数据库连接失败'
+                : $dbHealth['error'],
         ),
         'insecureSecrets' => Config::hasInsecureSecrets(),
     ), $healthy ? '服务运行正常' : '服务运行异常：数据库连接失败');

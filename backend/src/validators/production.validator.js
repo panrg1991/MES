@@ -47,21 +47,36 @@ const updateWorkOrderSchema = z.object({
   remark: z.string().max(500).optional(),
 });
 
+/** 全部工单状态枚举 */
+const WORK_ORDER_STATUS_VALUES = [
+  'pending',
+  'dispatched',
+  'in_progress',
+  'inspecting',
+  'quarantined',
+  'paused',
+  'completed',
+  'closed',
+];
+
 /** 工单分页查询 Schema */
 const workOrderQuerySchema = z.object({
   ...paginationQuery(),
   keyword: optionalQueryString(),
-  status: optionalQueryEnum(['pending', 'in_progress', 'paused', 'completed', 'closed']),
+  status: optionalQueryEnum(WORK_ORDER_STATUS_VALUES),
   priority: optionalQueryEnum(['low', 'medium', 'high', 'urgent']),
 });
 
-/** 状态流转 Schema */
+/** 状态流转 Schema（含任务派工字段） */
 const transitionStatusSchema = z.object({
-  toStatus: z.enum(
-    ['pending', 'in_progress', 'paused', 'completed', 'closed'],
-    { required_error: '目标状态不能为空' },
-  ),
+  toStatus: z.enum(WORK_ORDER_STATUS_VALUES, {
+    required_error: '目标状态不能为空',
+  }),
   remark: z.string().max(500, '备注最多 500 个字符').optional().default(''),
+  // 任务派工：班组 · 工位 · 设备
+  team: z.string().trim().max(100, '班组最多 100 个字符').optional(),
+  workstation: z.string().trim().max(100, '工位最多 100 个字符').optional(),
+  equipmentId: z.number().int().positive().nullable().optional(),
 });
 
 /** 报工录入 Schema */

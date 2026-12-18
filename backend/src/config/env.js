@@ -134,12 +134,23 @@ function resolveDatabaseUrl() {
 }
 
 /**
+ * 解析正整数配置（非法值回退默认值，避免 NaN 传播到 listen/body-parser）
+ * @param {string|undefined} value 原始值
+ * @param {number} fallback 默认值
+ * @returns {number} 解析结果
+ */
+function parsePositiveInt(value, fallback) {
+  const parsed = Number.parseInt(String(value ?? ''), 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+/**
  * 环境变量配置对象
- * 所有配置项均有默认值，确保服务可启动
+ * 所有配置项均有默认值，确保开发环境可启动
  */
 const config = {
   /** 服务端口 */
-  port: parseInt(process.env.PORT || '3000', 10),
+  port: parsePositiveInt(process.env.PORT, 3000),
 
   /**
    * 监听地址
@@ -179,7 +190,7 @@ const config = {
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
 
   /** 请求体大小限制（MB） */
-  bodyLimit: parseInt(process.env.BODY_LIMIT || '10', 10),
+  bodyLimit: parsePositiveInt(process.env.BODY_LIMIT, 10),
 
   /** 当前环境 */
   nodeEnv: process.env.NODE_ENV || 'development',
@@ -208,6 +219,18 @@ function validateConfig() {
   if (missing.length > 0) {
     throw new Error(`环境变量缺失: ${missing.join(', ')}，请检查 .env 文件`);
   }
+  if (config.port < 1 || config.port > 65535) {
+    throw new Error(`PORT 配置非法: ${config.port}（有效范围 1-65535）`);
+  }
+  if (config.bodyLimit < 1 || config.bodyLimit > 100) {
+    throw new Error(`BODY_LIMIT 配置非法: ${config.bodyLimit}（有效范围 1-100 MB）`);
+  }
+  // 生产环境与 PHP 后端保持同一口径：拒绝使用默认/占位/过短/相同的 JWT 密钥
+  if (config.nodeEnv === 'production' && hasInsecureSecrets()) {
+    throw new Error(
+      '生产环境 JWT_SECRET / JWT_REFRESH_SECRET 不安全：不能使用默认值、占位值、长度不足 32 位或两把密钥相同，请更换后重启',
+    );
+  }
 }
 
 /**
@@ -225,15 +248,29 @@ function describeDatabase() {
 }
 
 /**
- * 是否仍在使用不安全的 JWT 密钥（默认值 / 两个密钥相同）
- * 生产环境启动时据此打印醒目告警，避免把演示密钥带上线。
+ * 是否仍在使用不安全的 JWT 密钥
+ * 判定口径与 PHP Config::hasInsecureSecrets 对齐：
+ * 缺失 / 内置默认值 / 示例占位值（含 CHANGE_ME）/ 长度 < 32 / 两把密钥相同。
  * @returns {boolean} true 表示存在安全风险
  */
 function hasInsecureSecrets() {
+  const access = String(config.jwtSecret || '').trim();
+  const refresh = String(config.jwtRefreshSecret || '').trim();
+
+  if (access === '' || refresh === '') {
+    return true;
+  }
+  if (access === 'default-jwt-secret' || refresh === 'default-refresh-secret') {
+    return true;
+  }
+  if (access === refresh) {
+    return true;
+  }
   return (
-    config.jwtSecret === 'default-jwt-secret' ||
-    config.jwtRefreshSecret === 'default-refresh-secret' ||
-    config.jwtSecret === config.jwtRefreshSecret
+    /CHANGE_ME/i.test(access) ||
+    /CHANGE_ME/i.test(refresh) ||
+    access.length < 32 ||
+    refresh.length < 32
   );
 }
 

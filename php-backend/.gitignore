@@ -3,4 +3,6 @@
 runtime/*.log
 runtime/state.json
 runtime/denylist.json
+runtime/*.lock
 runtime/server_start
+runtime/*.tmp

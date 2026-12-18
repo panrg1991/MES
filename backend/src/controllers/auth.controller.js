@@ -4,7 +4,22 @@
  */
 
 const authService = require('../services/auth.service');
+const { verifyAccessToken, verifyRefreshToken } = require('../utils/jwt');
+const { revokeToken } = require('../utils/tokenDenylist');
 const { sendSuccess, sendError } = require('../utils/response');
+
+/**
+ * 从请求头提取 Bearer Token（不校验）
+ * @param {object} req Express 请求
+ * @returns {string} 令牌（不存在返回空串）
+ */
+function extractBearerToken(req) {
+  const header = req.headers.authorization;
+  if (typeof header !== 'string') return '';
+  const parts = header.split(' ');
+  if (parts.length !== 2 || parts[0] !== 'Bearer') return '';
+  return parts[1];
+}
 
 /**
  * POST /api/auth/login
@@ -46,11 +61,25 @@ async function refresh(req, res, next) {
 
 /**
  * POST /api/auth/logout
- * 用户登出（无状态 JWT，前端清除 Token 即可）
+ * 用户登出：服务端吊销当前 Access Token 与（可选传入的）Refresh Token
  */
 function logout(req, res) {
-  // JWT 无状态认证：登出仅需前端清除 Token，后端返回成功即可
-  // （如需服务端 Token 黑名单机制，可在此扩展）
+  const accessToken = extractBearerToken(req);
+  if (accessToken) {
+    const decoded = verifyAccessToken(accessToken);
+    if (decoded && decoded.jti && decoded.exp) {
+      revokeToken(decoded.jti, decoded.exp);
+    }
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  if (typeof body.refreshToken === 'string' && body.refreshToken) {
+    const decodedRefresh = verifyRefreshToken(body.refreshToken);
+    if (decodedRefresh && decodedRefresh.jti && decodedRefresh.exp) {
+      revokeToken(decodedRefresh.jti, decodedRefresh.exp);
+    }
+  }
+
   return sendSuccess(res, null, '已退出登录');
 }
 

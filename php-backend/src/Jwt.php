@@ -1,8 +1,13 @@
 <?php
 /**
  * MES 系统 - JWT 工具（HS256，与 Node jsonwebtoken 结果互通）
- * Payload 约定：Access = { userId, username, permissions, iat, exp }
- *              Refresh = { userId, username, iat, exp }
+ * Payload 约定：
+ *   Access  = { userId, username, permissions, tokenType: 'access', jti, pwdv, iat, exp }
+ *   Refresh = { userId, username, tokenType: 'refresh', jti, pwdv, iat, exp }
+ * 安全约束：
+ *   ① 固定校验 HS256，拒绝 alg=none / 其他算法；
+ *   ② 必须存在未过期的 exp；
+ *   ③ pwdv = SHA-256(passwordHash) 前 16 位，修改密码后旧令牌立即失效。
  */
 
 class Jwt
@@ -29,6 +34,19 @@ class Jwt
             $text .= str_repeat('=', 4 - $padding);
         }
         return base64_decode(strtr($text, '-_', '+/'));
+    }
+
+    /**
+     * 由密码哈希派生令牌版本摘要（与 Node passwordVersion 算法一致）
+     * @param string $passwordHash bcrypt 密码哈希
+     * @return string 16 位十六进制摘要
+     */
+    public static function passwordVersion($passwordHash)
+    {
+        if (!is_string($passwordHash) || $passwordHash === '') {
+            return '';
+        }
+        return substr(hash('sha256', $passwordHash), 0, 16);
     }
 
     /**
@@ -65,6 +83,16 @@ class Jwt
         if (count($parts) !== 3) {
             return null;
         }
+
+        // 固定算法：只接受 HS256，拒绝 alg=none 或任何其他算法
+        $header = json_decode(self::b64uDecode($parts[0]), true);
+        if (!is_array($header) || !isset($header['alg']) || $header['alg'] !== 'HS256') {
+            return null;
+        }
+        if (isset($header['typ']) && strtoupper((string) $header['typ']) !== 'JWT') {
+            return null;
+        }
+
         $expected = self::b64u(hash_hmac('sha256', $parts[0] . '.' . $parts[1], $secret, true));
         if (!hash_equals($expected, $parts[2])) {
             return null;
@@ -73,37 +101,77 @@ class Jwt
         if (!is_array($payload)) {
             return null;
         }
-        if (isset($payload['exp']) && time() >= (int) $payload['exp']) {
+        // 必须携带合法 exp，避免无过期时间的令牌永久有效
+        if (!isset($payload['exp']) || !is_numeric($payload['exp']) || time() >= (int) $payload['exp']) {
             return null;
         }
         return $payload;
     }
 
     /**
+     * 签发 Access Token（带 tokenType / jti / pwdv）
+     * @param array<string,mixed> $user 用户（id, username, passwordHash）
+     * @param array<int,string> $permissions 权限编码
+     * @return string
+     */
+    public static function accessToken($user, $permissions)
+    {
+        $accessSecret = (string) Config::get('JWT_SECRET', 'default-jwt-secret');
+        $payload = array(
+            'userId' => (int) $user['id'],
+            'username' => $user['username'],
+            'permissions' => $permissions,
+            'tokenType' => 'access',
+            'jti' => bin2hex(random_bytes(16)),
+        );
+        $pwdv = self::passwordVersion(isset($user['passwordHash']) ? $user['passwordHash'] : '');
+        if ($pwdv !== '') {
+            $payload['pwdv'] = $pwdv;
+        }
+        return self::sign(
+            $payload,
+            $accessSecret,
+            self::ttl((string) Config::get('JWT_EXPIRES_IN', '2h'), 7200)
+        );
+    }
+
+    /**
+     * 签发 Refresh Token（带 tokenType / jti / pwdv）
+     * @param array<string,mixed> $user 用户（id, username, passwordHash）
+     * @return string
+     */
+    public static function refreshToken($user)
+    {
+        $refreshSecret = (string) Config::get('JWT_REFRESH_SECRET', 'default-refresh-secret');
+        $payload = array(
+            'userId' => (int) $user['id'],
+            'username' => $user['username'],
+            'tokenType' => 'refresh',
+            'jti' => bin2hex(random_bytes(16)),
+        );
+        $pwdv = self::passwordVersion(isset($user['passwordHash']) ? $user['passwordHash'] : '');
+        if ($pwdv !== '') {
+            $payload['pwdv'] = $pwdv;
+        }
+        return self::sign(
+            $payload,
+            $refreshSecret,
+            self::ttl((string) Config::get('JWT_REFRESH_EXPIRES_IN', '7d'), 604800)
+        );
+    }
+
+    /**
      * 签发 Access + Refresh
-     * @param array{id:int,username:string} $user 用户
+     * @param array{id:int,username:string,passwordHash?:string} $user 用户
      * @param array<int,string> $permissions 权限编码
      * @return array{token:string,refreshToken:string}
      */
     public static function tokenPair($user, $permissions)
     {
-        $accessSecret = (string) Config::get('JWT_SECRET', 'default-jwt-secret');
-        $refreshSecret = (string) Config::get('JWT_REFRESH_SECRET', 'default-refresh-secret');
-
-        $token = self::sign(array(
-            'userId' => (int) $user['id'],
-            'username' => $user['username'],
-            'permissions' => $permissions,
-            // jti：登出时据此加入吊销名单（Node 端不校验该字段，互通无影响）
-            'jti' => bin2hex(random_bytes(16)),
-        ), $accessSecret, self::ttl((string) Config::get('JWT_EXPIRES_IN', '2h'), 7200));
-
-        $refreshToken = self::sign(array(
-            'userId' => (int) $user['id'],
-            'username' => $user['username'],
-        ), $refreshSecret, self::ttl((string) Config::get('JWT_REFRESH_EXPIRES_IN', '7d'), 604800));
-
-        return array('token' => $token, 'refreshToken' => $refreshToken);
+        return array(
+            'token' => self::accessToken($user, $permissions),
+            'refreshToken' => self::refreshToken($user),
+        );
     }
 
     /**

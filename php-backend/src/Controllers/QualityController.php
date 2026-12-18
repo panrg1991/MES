@@ -260,7 +260,11 @@ class QualityController
         ));
 
         $workOrderId = (int) $body['workOrderId'];
-        if (Db::val('SELECT COUNT(*) FROM work_orders WHERE id = ?', array($workOrderId)) == 0) {
+        $workOrder = Db::one(
+            'SELECT id, status FROM work_orders WHERE id = ?',
+            array($workOrderId)
+        );
+        if ($workOrder === null) {
             throw new HttpException('关联工单不存在', 404);
         }
 
@@ -287,7 +291,7 @@ class QualityController
         $current = Auth::user();
         $result = self::determineResult($items);
 
-        $inspectionId = Db::tx(function () use ($body, $workOrderId, $items, $result, $current) {
+        $inspectionId = Db::tx(function () use ($body, $workOrderId, $workOrder, $items, $result, $current) {
             $now = Db::nowParam();
             $id = Db::insert('quality_inspections', array(
                 'workOrderId' => $workOrderId,
@@ -310,6 +314,26 @@ class QualityController
                     'remark' => $item['remark'],
                 ));
             }
+
+            // 检验不合格：工单隔离，进入异常处理（隔离与评审）
+            if ($result === 'fail'
+                && in_array($workOrder['status'], array('in_progress', 'inspecting'), true)) {
+                $affected = Db::exec(
+                    'UPDATE work_orders SET status = ?, updatedAt = ? WHERE id = ? AND status = ?',
+                    array('quarantined', $now, $workOrderId, $workOrder['status'])
+                );
+                if ($affected > 0) {
+                    Db::insert('work_order_status_logs', array(
+                        'workOrderId' => $workOrderId,
+                        'fromStatus' => $workOrder['status'],
+                        'toStatus' => 'quarantined',
+                        'operatorId' => (int) $current['userId'],
+                        'changedAt' => $now,
+                        'remark' => '检验不合格，隔离评审（检验记录 #' . $id . '）',
+                    ));
+                }
+            }
+
             return $id;
         });
 
@@ -556,18 +580,78 @@ class QualityController
         }
 
         $current = Auth::user();
-        $now = Db::nowParam();
-        $data = array(
-            'handlingMethod' => $body['handlingMethod'],
-            'handledBy' => (int) $current['userId'],
-            'handledAt' => $now,
-            'updatedAt' => $now,
-        );
-        if (array_key_exists('remark', $body)) {
-            $data['remark'] = $body['remark'];
-        }
+        $handlerId = (int) $current['userId'];
+        $method = (string) $body['handlingMethod'];
+        $remark = array_key_exists('remark', $body) ? (string) $body['remark'] : null;
 
-        Db::update('defect_records', $data, 'id = ?', array($id));
+        Db::tx(function () use ($id, $existing, $body, $method, $remark, $handlerId) {
+            $now = Db::nowParam();
+            $data = array(
+                'handlingMethod' => $method,
+                'handledBy' => $handlerId,
+                'handledAt' => $now,
+                'updatedAt' => $now,
+            );
+            if ($remark !== null) {
+                $data['remark'] = $remark;
+            }
+            Db::update('defect_records', $data, 'id = ?', array($id));
+
+            $workOrderId = (int) $existing['workOrderId'];
+            $workOrder = Db::one('SELECT * FROM work_orders WHERE id = ?', array($workOrderId));
+            if ($workOrder !== null) {
+                if ($method === 'scrap') {
+                    // 决定报废：登记报废数量
+                    Db::exec(
+                        'UPDATE work_orders SET scrapQty = COALESCE(scrapQty, 0) + ?, updatedAt = ? WHERE id = ?',
+                        array((int) $existing['quantity'], $now, $workOrderId)
+                    );
+                }
+
+                $status = $workOrder['status'];
+                if ($method === 'rework' && ($status === 'quarantined' || $status === 'inspecting')) {
+                    // 批准返工：退回工序执行，返工次数 +1
+                    $start = $workOrder['actualStart'] === null ? $now : $workOrder['actualStart'];
+                    $affected = Db::exec(
+                        'UPDATE work_orders SET status = ?, reworkCount = COALESCE(reworkCount, 0) + 1,'
+                        . ' actualStart = ?, updatedAt = ? WHERE id = ? AND status = ?',
+                        array('in_progress', $start, $now, $workOrderId, $status)
+                    );
+                    if ($affected > 0) {
+                        Db::insert('work_order_status_logs', array(
+                            'workOrderId' => $workOrderId,
+                            'fromStatus' => $status,
+                            'toStatus' => 'in_progress',
+                            'operatorId' => $handlerId,
+                            'changedAt' => $now,
+                            'remark' => '批准返工，退回工序执行：' . $existing['defectType']
+                                . ' × ' . (int) $existing['quantity']
+                                . ($remark !== null && $remark !== '' ? '（' . $remark . '）' : ''),
+                        ));
+                    }
+                }
+
+                if ($method === 'concession' && $status === 'quarantined') {
+                    // 让步接收：转回检验确认
+                    $affected = Db::exec(
+                        'UPDATE work_orders SET status = ?, updatedAt = ? WHERE id = ? AND status = ?',
+                        array('inspecting', $now, $workOrderId, $status)
+                    );
+                    if ($affected > 0) {
+                        Db::insert('work_order_status_logs', array(
+                            'workOrderId' => $workOrderId,
+                            'fromStatus' => $status,
+                            'toStatus' => 'inspecting',
+                            'operatorId' => $handlerId,
+                            'changedAt' => $now,
+                            'remark' => '让步接收，转检验确认：' . $existing['defectType']
+                                . ' × ' . (int) $existing['quantity'],
+                        ));
+                    }
+                }
+            }
+        });
+
         $list = self::queryDefects('dr.id = ?', array($id));
         Http::ok($list[0], '不良品处理成功');
     }

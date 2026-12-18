@@ -39,6 +39,7 @@ import {
 } from '@ant-design/icons';
 import { Dropdown, Avatar, message, MenuProps } from 'antd';
 import { useAuthStore } from '@/stores/authStore';
+import { logout as logoutApi, getProfile } from '@/api/auth.api';
 import PageLoading from '@/components/common/PageLoading';
 import SystemInfoModal from '@/components/common/SystemInfoModal';
 
@@ -123,6 +124,11 @@ const menuData: MenuConfigItem[] = [
         path: '/quality/traceability',
         name: '质量追溯',
         permission: 'quality:traceability',
+      },
+      {
+        path: '/quality/process-data',
+        name: '工艺数据',
+        permission: 'quality:process',
       },
     ],
   },
@@ -272,10 +278,30 @@ function findSiderScrollContainer(): HTMLElement | null {
 function MainLayout() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, clearAuth, hasPermission, permissions } = useAuthStore();
+  const { token, user, clearAuth, hasPermission, permissions, setProfile } = useAuthStore();
   const [collapsed, setCollapsed] = useState(false);
   /** 系统信息弹窗（排障用：显示 API 地址与后端/数据库连通状态） */
   const [systemInfoOpen, setSystemInfoOpen] = useState(false);
+
+  // 启动/刷新时从后端同步最新权限，避免角色新增权限后旧登录态（localStorage）一直不生效
+  useEffect(() => {
+    if (!token) {
+      return undefined;
+    }
+    let cancelled = false;
+    getProfile()
+      .then((res) => {
+        if (!cancelled) {
+          setProfile(res.user, res.permissions);
+        }
+      })
+      .catch(() => {
+        // 拉取失败（如 token 过期）时交由请求拦截器处理，保留本地权限
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, setProfile]);
 
   /** 侧边栏菜单滚动位置（切换页面时恢复，避免每次都要重新滑动） */
   const siderScrollTopRef = useRef(0);
@@ -365,11 +391,16 @@ function MainLayout() {
     return filterMenu(menuData);
   }, [permissions, hasPermission]);
 
-  /** 处理退出登录 */
-  const handleLogout = () => {
-    clearAuth();
-    message.success('已退出登录');
-    navigate('/login', { replace: true });
+  /** 处理退出登录：先尽力吊销服务端令牌，再清理本地认证态 */
+  const handleLogout = async () => {
+    const { token, refreshToken } = useAuthStore.getState();
+    try {
+      await logoutApi(refreshToken ?? undefined, token ?? undefined);
+    } finally {
+      clearAuth();
+      message.success('已退出登录');
+      navigate('/login', { replace: true });
+    }
   };
 
   /** 用户下拉菜单项：修改密码 / 系统信息 / 退出登录 */

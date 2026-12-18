@@ -211,6 +211,43 @@ describe('src/config/env - 其他配置项与对外方法', () => {
     expect(config.isDev).toBe(false);
   });
 
+  test('生产环境使用默认/弱 JWT 密钥时 validateConfig 拒绝启动', () => {
+    const { validateConfig } = loadEnv({ NODE_ENV: 'production', DB_TYPE: 'sqlite' });
+    expect(() => validateConfig()).toThrow(/JWT_SECRET/);
+
+    const weak = loadEnv({
+      NODE_ENV: 'production',
+      DB_TYPE: 'sqlite',
+      JWT_SECRET: 'CHANGE_ME_TO_STRONG_SECRET_ACCESS',
+      JWT_REFRESH_SECRET: 'CHANGE_ME_TO_STRONG_SECRET_REFRESH',
+    });
+    expect(() => weak.validateConfig()).toThrow(/JWT_SECRET/);
+
+    const same = loadEnv({
+      NODE_ENV: 'production',
+      DB_TYPE: 'sqlite',
+      JWT_SECRET: 'a'.repeat(40),
+      JWT_REFRESH_SECRET: 'a'.repeat(40),
+    });
+    expect(() => same.validateConfig()).toThrow(/JWT_SECRET/);
+  });
+
+  test('生产环境使用强且不同的 JWT 密钥可通过校验', () => {
+    const mod = loadEnv({
+      NODE_ENV: 'production',
+      DB_TYPE: 'sqlite',
+      JWT_SECRET: 'a'.repeat(40),
+      JWT_REFRESH_SECRET: 'b'.repeat(40),
+    });
+    expect(() => mod.validateConfig()).not.toThrow();
+  });
+
+  test('非法 PORT / BODY_LIMIT 回退默认值或拒绝越界值', () => {
+    expect(loadEnv({ PORT: 'abc' }).config.port).toBe(3000);
+    expect(loadEnv({ PORT: '70000', DB_TYPE: 'sqlite' }).validateConfig).toThrow();
+    expect(loadEnv({ BODY_LIMIT: '101', DB_TYPE: 'sqlite' }).validateConfig).toThrow();
+  });
+
   test('AUTO_SEED 仅 true 字符串时开启', () => {
     expect(loadEnv({ AUTO_SEED: 'true' }).config.autoSeed).toBe(true);
     expect(loadEnv({ AUTO_SEED: 'TRUE' }).config.autoSeed).toBe(true);

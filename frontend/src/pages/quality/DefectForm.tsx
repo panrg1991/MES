@@ -35,11 +35,11 @@ import { useAuthStore } from '@/stores/authStore';
 
 const { TextArea } = Input;
 
-/** 处理方式选项 */
+/** 处理方式选项（与工单流转联动） */
 const HANDLING_OPTIONS = [
-  { label: '返工', value: 'rework' },
-  { label: '报废', value: 'scrap' },
-  { label: '让步接收', value: 'concession' },
+  { label: '返工（工单退回工序执行，返工次数+1）', value: 'rework' },
+  { label: '报废（登记报废数量）', value: 'scrap' },
+  { label: '让步接收（转检验确认后可完工）', value: 'concession' },
 ];
 
 /** 不良类型预设选项 */
@@ -323,11 +323,11 @@ function DefectForm({
         </Form.Item>
 
         <Form.Item
-          label="处理备注"
+          label="评审说明"
           name="remark"
           rules={[{ max: 500, message: '备注最多 500 个字符' }]}
         >
-          <TextArea rows={3} placeholder="请输入处理备注" />
+          <TextArea rows={3} placeholder="请输入评审说明/返工方案（可选）" />
         </Form.Item>
       </Form>
     </Modal>

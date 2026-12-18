@@ -49,6 +49,8 @@ class Validate
         'scheduleDate' => '排班日期',
         'workDate' => '工作日期',
         'handlingMethod' => '处理方式',
+        'team' => '班组',
+        'workstation' => '工位',
         'requestId' => 'requestId',
         'refreshToken' => '刷新令牌',
     );

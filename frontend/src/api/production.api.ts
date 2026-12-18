@@ -10,6 +10,8 @@ import type {
   WorkOrderPriority,
   ProductionReport,
   WorkOrderStatusLog,
+  ProcessDataRecord,
+  ProcessParamDefinition,
 } from '@/types';
 import type { PaginatedData } from '@/types/api';
 
@@ -31,6 +33,10 @@ export interface WorkOrderDetail extends WorkOrderListItem {
       operator?: { id: number; name: string; department: string };
     }
   >;
+  /** 关联的工艺采集数据（按设备+执行时段自动关联） */
+  processData: ProcessDataRecord[];
+  processDataCount: number;
+  processParamDefinitions: ProcessParamDefinition[];
 }
 
 /** 创建工单请求体 */
@@ -66,10 +72,16 @@ export interface WorkOrderQueryParams {
   priority?: WorkOrderPriority;
 }
 
-/** 状态流转请求体 */
+/** 状态流转请求体（含任务派工字段） */
 export interface TransitionStatusRequest {
   toStatus: WorkOrderStatus;
   remark?: string;
+  /** 任务派工：班组 */
+  team?: string;
+  /** 任务派工：工位 */
+  workstation?: string;
+  /** 任务派工：设备 */
+  equipmentId?: number | null;
 }
 
 /** 报工录入请求体 */

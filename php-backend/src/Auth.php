@@ -89,9 +89,17 @@ class Auth
             throw new HttpException('认证令牌已过期或无效', 401);
         }
 
-        // 登出后进入吊销名单的 Token 立即失效（未携带 jti 的旧 Token 不受影响）
-        if (!empty($decoded['jti']) && is_string($decoded['jti'])
-            && TokenDenylist::has($decoded['jti'])) {
+        // 只接受 Access Token，拒绝把 Refresh Token 当作访问令牌使用
+        if (!isset($decoded['tokenType']) || $decoded['tokenType'] !== 'access') {
+            Http::log('auth_invalid_token_type', array('method' => Http::method(), 'path' => Http::path()));
+            throw new HttpException('认证令牌已过期或无效', 401);
+        }
+
+        // 登出后进入吊销名单的 Token 立即失效（jti 必须存在）
+        if (empty($decoded['jti']) || !is_string($decoded['jti'])) {
+            throw new HttpException('认证令牌已过期或无效', 401);
+        }
+        if (TokenDenylist::has($decoded['jti'])) {
             Http::log('auth_token_revoked', array(
                 'userId' => isset($decoded['userId']) ? (int) $decoded['userId'] : 0,
                 'method' => Http::method(),
@@ -105,8 +113,8 @@ class Auth
             throw new HttpException('认证令牌已过期或无效', 401);
         }
 
-        // 账号实时校验：停用 / 删除后旧 Token 不再可用
-        $row = Db::one('SELECT id, username, status FROM users WHERE id = ?', array($userId));
+        // 账号实时校验：停用 / 删除 / 修改密码后旧 Token 不再可用
+        $row = Db::one('SELECT id, username, status, passwordHash FROM users WHERE id = ?', array($userId));
         if ($row === null || !$row['status']) {
             Http::log('auth_user_inactive', array(
                 'userId' => $userId,
@@ -114,6 +122,18 @@ class Auth
                 'path' => Http::path(),
             ));
             throw new HttpException('账号不存在或已停用，请重新登录', 401);
+        }
+
+        // 密码版本校验：修改/重置密码后，已签发的 Access Token 立即失效
+        $tokenPwdv = isset($decoded['pwdv']) && is_string($decoded['pwdv']) ? $decoded['pwdv'] : '';
+        $currentPwdv = Jwt::passwordVersion((string) $row['passwordHash']);
+        if ($tokenPwdv === '' || $currentPwdv === '' || !hash_equals($currentPwdv, $tokenPwdv)) {
+            Http::log('auth_password_changed', array(
+                'userId' => $userId,
+                'method' => Http::method(),
+                'path' => Http::path(),
+            ));
+            throw new HttpException('认证令牌已失效，请重新登录', 401);
         }
 
         self::$currentUser = array(
@@ -125,17 +145,27 @@ class Auth
     }
 
     /**
-     * 解析 Token 载荷（仅验签与有效期，不校验账号状态）
+     * 解析 Token 载荷（仅验签、有效期与令牌类型，不校验账号状态）
      * @param string $token 原始 Token
+     * @param string $expectedType 期望类型：access | refresh
      * @return array<string,mixed>|null
      */
-    public static function tokenPayload($token)
+    public static function tokenPayload($token, $expectedType = 'access')
     {
         if (!is_string($token) || $token === '') {
             return null;
         }
-        $decoded = Jwt::verify($token, (string) Config::get('JWT_SECRET', 'default-jwt-secret'));
-        return is_array($decoded) ? $decoded : null;
+        $secret = $expectedType === 'refresh'
+            ? (string) Config::get('JWT_REFRESH_SECRET', 'default-refresh-secret')
+            : (string) Config::get('JWT_SECRET', 'default-jwt-secret');
+        $decoded = Jwt::verify($token, $secret);
+        if (!is_array($decoded)) {
+            return null;
+        }
+        if (!isset($decoded['tokenType']) || $decoded['tokenType'] !== $expectedType) {
+            return null;
+        }
+        return $decoded;
     }
 
     /**
@@ -145,7 +175,24 @@ class Auth
      */
     public static function revoke($token)
     {
-        $decoded = self::tokenPayload($token);
+        $decoded = self::tokenPayload($token, 'access');
+        if ($decoded === null) {
+            return false;
+        }
+        if (empty($decoded['jti']) || empty($decoded['exp'])) {
+            return false;
+        }
+        return TokenDenylist::add((string) $decoded['jti'], (int) $decoded['exp']);
+    }
+
+    /**
+     * 吊销一个 Refresh Token（登出）
+     * @param string $token 原始 Refresh Token
+     * @return bool 是否成功加入吊销名单
+     */
+    public static function revokeRefresh($token)
+    {
+        $decoded = self::tokenPayload($token, 'refresh');
         if ($decoded === null) {
             return false;
         }

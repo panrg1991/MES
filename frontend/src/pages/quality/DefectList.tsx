@@ -262,9 +262,9 @@ function DefectList() {
         mode="create"
         visible={createVisible}
         onClose={() => setCreateVisible(false)}
-        onSuccess={() =>
-          queryClient.invalidateQueries({ queryKey: ['defects'] })
-        }
+        onSuccess={() => {
+          queryClient.invalidateQueries({ queryKey: ['defects'] });
+        }}
       />
 
       {/* 处理不良品弹窗 */}
@@ -273,9 +273,11 @@ function DefectList() {
         defect={handleTarget}
         visible={!!handleTarget}
         onClose={() => setHandleTarget(null)}
-        onSuccess={() =>
-          queryClient.invalidateQueries({ queryKey: ['defects'] })
-        }
+        onSuccess={() => {
+          queryClient.invalidateQueries({ queryKey: ['defects'] });
+          queryClient.invalidateQueries({ queryKey: ['workOrders'] });
+          queryClient.invalidateQueries({ queryKey: ['workOrder'] });
+        }}
       />
     </div>
   );

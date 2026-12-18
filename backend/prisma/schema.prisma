@@ -1,7 +1,7 @@
 // =====================================================
 // MES 车间制造执行系统 - Prisma 数据模型定义
 // 数据库：SQLite（开发）→ MySQL 8.0（生产，切换 datasource provider 并添加 @db.VarChar 即可）
-// 共 27 张表，覆盖 P0（MVP）+ P1（第一迭代）
+// 共 28 张表，覆盖 P0（MVP）+ P1（第一迭代）+ 工艺数据采集扩展
 // 设计原则：预留 workshopId 支持多车间扩展；所有表包含 createdAt / updatedAt 审计字段
 // 级联策略：删除用户 → SetNull（保留业务数据）；删除工单 → Cascade（级联删除报工记录）
 // =====================================================
@@ -137,29 +137,39 @@ model WorkOrder {
   quantity     Int      // 计划数量
   completedQty Int      @default(0) // 已完成数量
   defectQty    Int      @default(0) // 不良数量
-  status       String   @default("pending") // pending | in_progress | paused | completed | closed
+  scrapQty     Int      @default(0) // 登记报废数量（不良品评审为报废时累加）
+  reworkCount  Int      @default(0) // 返工次数（检验不合格批准返工时累加）
+  status       String   @default("pending") // pending | dispatched | in_progress | inspecting | quarantined | paused | completed | closed
   workshopId   Int?     // 所属车间 ID
+  // 任务派工（班组 · 工位 · 设备）
+  team         String   @default("") // 派工班组
+  workstation  String   @default("") // 派工工位
+  equipmentId  Int?     // 派工设备 ID
+  preparedAt   DateTime? // 开工准备确认时间
   priority     String   @default("medium") // low | medium | high | urgent
   planStart    DateTime? // 计划开始时间
   planEnd      DateTime? // 计划结束时间
   actualStart  DateTime? // 实际开始时间
   actualEnd    DateTime? // 实际结束时间
-  remark       String   @default("") // 备注
+  remark       String   @default("") // 备注（生产要求）
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   // 关联关系（删除工单时级联删除关联业务数据）
   workshop    Workshop?             @relation(fields: [workshopId], references: [id], onDelete: SetNull)
+  equipment   Equipment?            @relation(fields: [equipmentId], references: [id], onDelete: SetNull)
   reports     ProductionReport[]
   statusLogs  WorkOrderStatusLog[]
   inspections QualityInspection[]
   defects     DefectRecord[]
   workHours   WorkHoursRecord[]
   schedules   ProductionSchedule[]
+  processData ProcessData[]
 
   // 高频查询：列表按状态/车间过滤 + 按创建时间倒序
   @@index([status, createdAt])
   @@index([workshopId])
+  @@index([equipmentId])
   @@index([productCode])
   @@map("work_orders")
 }
@@ -257,10 +267,41 @@ model Equipment {
   breakdownRecords   BreakdownRecord[]
   defectRecords     DefectRecord[]
   schedules         ProductionSchedule[]
+  workOrders        WorkOrder[]
+  processData       ProcessData[]
 
   @@index([status])
   @@index([workshopId])
   @@map("equipment")
+}
+
+/// 工艺数据采集表（外部采集系统上传，无工单号，按设备 + 采集时间自动关联工单）
+model ProcessData {
+  id            Int      @id @default(autoincrement())
+  equipmentId   Int?     // 设备 ID（按上传的设备编码匹配设备台账）
+  equipmentCode String   // 设备编码（上传值/设备台账编码快照）
+  workOrderId   Int?     // 自动关联的工单 ID（设备 + 采集时间落入工单实际执行时段）
+  workOrderNo   String   @default("") // 关联工单号快照
+  collectedAt   DateTime // 采集时间（设备侧时间）
+  workpieceNo   String   @default("") // 工件编号（单件追溯标识，缺失时自动生成）
+  dataStatus    String   @default("normal") // normal | abnormal
+  processParams String   @default("{}") // 工艺参数 JSON：{ 参数key: 数值 }
+  source        String   @default("external") // external | mock | manual
+  remark        String   @default("")
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // 关联关系
+  equipment Equipment? @relation(fields: [equipmentId], references: [id], onDelete: SetNull)
+  workOrder WorkOrder? @relation(fields: [workOrderId], references: [id], onDelete: SetNull)
+
+  // 工单关联/设备时间窗查询/列表筛选
+  @@index([equipmentId, collectedAt])
+  @@index([workOrderId])
+  @@index([collectedAt])
+  @@index([workpieceNo])
+  @@index([dataStatus])
+  @@map("process_data")
 }
 
 /// 设备状态变更日志表

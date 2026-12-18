@@ -5,8 +5,30 @@
 
 const bcrypt = require('bcryptjs');
 const { prisma } = require('../config/database');
-const { signTokenPair, verifyRefreshToken } = require('../utils/jwt');
+const {
+  signTokenPair,
+  verifyRefreshToken,
+  passwordVersion,
+} = require('../utils/jwt');
+const { isTokenRevoked, revokeToken } = require('../utils/tokenDenylist');
 const { logger } = require('../utils/logger');
+
+/** 用户查询统一包含角色与权限（登录/刷新/鉴权/个人信息共用） */
+const USER_PERMISSION_INCLUDE = {
+  userRoles: {
+    include: {
+      role: {
+        include: {
+          rolePermissions: {
+            include: {
+              permission: true,
+            },
+          },
+        },
+      },
+    },
+  },
+};
 
 // ==================== 登录暴破防护（P0） ====================
 // 策略：同一账号 15 分钟内失败满 5 次 → 锁定 15 分钟（429）
@@ -15,6 +37,8 @@ const { logger } = require('../utils/logger');
 const MAX_LOGIN_FAILURES = 5;
 const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_LOCK_MS = 15 * 60 * 1000;
+/** 失败状态表上限（防止随机用户名造成内存持续增长） */
+const MAX_LOGIN_FAILURE_ENTRIES = 5000;
 
 // 用户不存在时也做一次 bcrypt 比对，避免通过响应耗时枚举有效用户名
 const DUMMY_PASSWORD_HASH =
@@ -87,10 +111,18 @@ function recordLoginFailure(username) {
   }
   loginFailures.set(username, state);
 
-  // 简单清扫，避免大量随机用户名导致 Map 无限增长
-  if (loginFailures.size > 1000) {
+  // 清理过期记录并在超上限时淘汰最早记录，避免大量随机用户名导致 Map 无限增长
+  if (loginFailures.size > MAX_LOGIN_FAILURE_ENTRIES) {
     for (const [key, value] of loginFailures) {
-      if (value.lockedUntil <= now && now - value.firstAt > LOGIN_FAILURE_WINDOW_MS) {
+      if (now - value.firstAt > LOGIN_FAILURE_WINDOW_MS) {
+        loginFailures.delete(key);
+      }
+    }
+    if (loginFailures.size > MAX_LOGIN_FAILURE_ENTRIES) {
+      const oldest = Array.from(loginFailures.entries())
+        .sort((a, b) => a[1].firstAt - b[1].firstAt)
+        .slice(0, loginFailures.size - MAX_LOGIN_FAILURE_ENTRIES);
+      for (const [key] of oldest) {
         loginFailures.delete(key);
       }
     }
@@ -129,21 +161,7 @@ async function login(username, password, context = {}) {
   // 1. 查询用户（含角色和权限）
   const user = await prisma.user.findUnique({
     where: { username },
-    include: {
-      userRoles: {
-        include: {
-          role: {
-            include: {
-              rolePermissions: {
-                include: {
-                  permission: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
+    include: USER_PERMISSION_INCLUDE,
   });
 
   // 2. 用户不存在：仍执行一次哈希比对，避免响应耗时差异泄露用户名是否存在
@@ -193,9 +211,9 @@ async function login(username, password, context = {}) {
   // 6. 提取权限编码列表
   const permissions = extractPermissionCodes(user.userRoles);
 
-  // 7. 签发 JWT
+  // 7. 签发 JWT（携带密码版本，修改密码后旧令牌立即失效）
   const { token, refreshToken } = signTokenPair(
-    { id: user.id, username: user.username },
+    { id: user.id, username: user.username, passwordHash: user.passwordHash },
     permissions,
   );
 
@@ -214,38 +232,29 @@ async function login(username, password, context = {}) {
 }
 
 /**
- * 刷新令牌
- * @param {string} refreshToken - 刷新令牌
- * @returns {Promise<{token: string}>}
- * @throws {Error} 刷新令牌无效
+ * 刷新令牌（旋转 Refresh Token：旧 Refresh Token 使用后立即失效）
+ * @param {string} refreshTokenStr - 刷新令牌
+ * @returns {Promise<{token: string, refreshToken: string}>}
+ * @throws {Error} 刷新令牌无效 / 已吊销 / 用户已停用 / 密码已变更
  */
 async function refreshToken(refreshTokenStr) {
-  // 1. 验证刷新令牌
+  // 1. 验证刷新令牌（固定 HS256 + Refresh 类型）
   const decoded = verifyRefreshToken(refreshTokenStr);
-  if (!decoded) {
+  if (!decoded || !decoded.jti) {
     const error = new Error('刷新令牌已过期或无效');
     error.statusCode = 401;
     throw error;
   }
+  if (isTokenRevoked(decoded.jti)) {
+    const error = new Error('刷新令牌已失效，请重新登录');
+    error.statusCode = 401;
+    throw error;
+  }
 
-  // 2. 查询用户确保仍然有效
+  // 2. 查询用户并校验状态与密码版本
   const user = await prisma.user.findUnique({
     where: { id: decoded.userId },
-    include: {
-      userRoles: {
-        include: {
-          role: {
-            include: {
-              rolePermissions: {
-                include: {
-                  permission: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
+    include: USER_PERMISSION_INCLUDE,
   });
 
   if (!user || !user.status) {
@@ -253,18 +262,50 @@ async function refreshToken(refreshTokenStr) {
     error.statusCode = 401;
     throw error;
   }
+  if (!decoded.pwdv || decoded.pwdv !== passwordVersion(user.passwordHash)) {
+    const error = new Error('密码已变更，请重新登录');
+    error.statusCode = 401;
+    throw error;
+  }
 
-  // 3. 提取最新权限并签发新令牌
+  // 3. 按最新权限签发新令牌对，并吊销旧 Refresh Token（轮换）
   const permissions = extractPermissionCodes(user.userRoles);
+  const pair = signTokenPair(
+    { id: user.id, username: user.username, passwordHash: user.passwordHash },
+    permissions,
+  );
+  revokeToken(decoded.jti, decoded.exp);
 
-  const { signAccessToken } = require('../utils/jwt');
-  const newToken = signAccessToken({
+  return { token: pair.token, refreshToken: pair.refreshToken };
+}
+
+/**
+ * 鉴权中间件使用：实时解析有效用户与最新权限
+ * 停用/删除用户、修改密码、回收角色权限后，旧 Access Token 立即失效。
+ * @param {number} userId 用户 ID
+ * @param {string} tokenPwdv 令牌中的密码版本
+ * @returns {Promise<{userId: number, username: string, permissions: string[]}|null>}
+ */
+async function resolveActiveUser(userId, tokenPwdv) {
+  const id = Number(userId);
+  if (!Number.isInteger(id) || id <= 0 || typeof tokenPwdv !== 'string' || !tokenPwdv) {
+    return null;
+  }
+  const user = await prisma.user.findUnique({
+    where: { id },
+    include: USER_PERMISSION_INCLUDE,
+  });
+  if (!user || !user.status) {
+    return null;
+  }
+  if (tokenPwdv !== passwordVersion(user.passwordHash)) {
+    return null;
+  }
+  return {
     userId: user.id,
     username: user.username,
-    permissions,
-  });
-
-  return { token: newToken };
+    permissions: extractPermissionCodes(user.userRoles),
+  };
 }
 
 /**
@@ -276,21 +317,7 @@ async function refreshToken(refreshTokenStr) {
 async function getProfile(userId) {
   const user = await prisma.user.findUnique({
     where: { id: userId },
-    include: {
-      userRoles: {
-        include: {
-          role: {
-            include: {
-              rolePermissions: {
-                include: {
-                  permission: true,
-                },
-              },
-            },
-          },
-        },
-      },
-    },
+    include: USER_PERMISSION_INCLUDE,
   });
 
   if (!user) {
@@ -390,6 +417,7 @@ function extractPermissionCodes(userRoles) {
 module.exports = {
   login,
   refreshToken,
+  resolveActiveUser,
   getProfile,
   changePassword,
   hashPassword,

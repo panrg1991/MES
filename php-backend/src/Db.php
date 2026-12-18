@@ -20,7 +20,7 @@ class Db
     private static $dateColumns = array(
         'users' => array('createdAt', 'updatedAt'),
         'roles' => array('createdAt', 'updatedAt'),
-        'work_orders' => array('planStart', 'planEnd', 'actualStart', 'actualEnd', 'createdAt', 'updatedAt'),
+        'work_orders' => array('planStart', 'planEnd', 'actualStart', 'actualEnd', 'preparedAt', 'createdAt', 'updatedAt'),
         'production_reports' => array('reportTime'),
         'work_order_status_logs' => array('changedAt'),
         'production_schedules' => array('plannedStart', 'plannedEnd', 'actualStart', 'actualEnd', 'createdAt', 'updatedAt'),

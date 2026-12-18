@@ -1,26 +1,26 @@
 ========== MySQL 初始化脚本静态自检报告 ==========
 SQL 文件：D:\MES-hl\managementsystem\database\mes-mysql-init.sql
-行数：1074 行，字符数：62691
-DDL 表数量：27
-外键数量：38
-INSERT 行数统计：{"permissions":109,"roles":3,"users":2,"workshops":1,"equipment":5}
-SQL 解析器：node-sql-parser（MySQL 方言）解析通过 45/45 条语句
+行数：1120 行，字符数：65932
+DDL 表数量：28
+外键数量：40
+INSERT 行数统计：{"permissions":112,"roles":3,"users":2,"workshops":1,"equipment":5}
+SQL 解析器：node-sql-parser（MySQL 方言）解析通过 46/46 条语句
 
 【Prisma Schema】共 1 项，失败 0 项
 
-【DDL 结构】共 55 项，失败 0 项
+【DDL 结构】共 57 项，失败 0 项
 
-【字段比对】共 81 项，失败 0 项
+【字段比对】共 84 项，失败 0 项
 
 【类型映射】共 6 项，失败 0 项
 
-【类型比对】共 228 项，失败 0 项
+【类型比对】共 247 项，失败 0 项
 
-【可空性比对】共 228 项，失败 0 项
+【可空性比对】共 247 项，失败 0 项
 
-【约束比对】共 85 项，失败 0 项
+【约束比对】共 92 项，失败 0 项
 
-【外键校验】共 226 项，失败 0 项
+【外键校验】共 238 项，失败 0 项
 
 【INSERT 校验】共 39 项，失败 0 项
 
@@ -32,5 +32,5 @@ SQL 解析器：node-sql-parser（MySQL 方言）解析通过 45/45 条语句
 
 【SQL 语法解析】共 1 项，失败 0 项
 
-总计：980 项断言，通过 980 项，失败 0 项
+总计：1042 项断言，通过 1042 项，失败 0 项
 VALIDATION_IS_PASS: YES

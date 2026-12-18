@@ -1,10 +1,10 @@
 <?php
 /**
- * MES 系统 - Access Token 吊销名单（jti）
+ * MES 系统 - Access / Refresh Token 吊销名单（jti）
  * ---------------------------------------------------------------------------
- * JWT 本身无状态，登出/强制下线通过 jti 黑名单实现：
+ * JWT 本身无状态，登出/刷新轮换通过 jti 黑名单实现：
  *   · 只保存未过期的条目，写入时顺带清理到期项（exp 到期自动失效）；
- *   · 采用「临时文件 + 原子改名」写入，读路径无需加锁，不会读到半截内容；
+ *   · 采用「锁文件串行化 + 临时文件 + 原子改名」写入，读路径无需加锁且不会读到半截内容；
  *   · 单机部署用文件，多实例/多机部署请替换为 Redis 等集中存储。
  */
 
@@ -70,36 +70,49 @@ class TokenDenylist
             return false;
         }
 
-        $data = self::read();
-        foreach ($data as $key => $value) {
-            if ((int) $value <= $now) {
-                unset($data[$key]);
-            }
-        }
-        $data[$jti] = (int) $exp;
-        if (count($data) > self::MAX_ITEMS) {
-            asort($data);
-            $data = array_slice($data, -self::MAX_ITEMS, null, true);
-        }
-
         $file = self::file();
         $dir = dirname($file);
         if (!is_dir($dir)) {
             @mkdir($dir, 0750, true);
         }
-        $json = json_encode($data);
-        if ($json === false) {
-            return false;
-        }
 
-        $temp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
-        if (@file_put_contents($temp, $json, LOCK_EX) === false) {
-            return false;
+        // 串行化读改写，避免并发登出丢失吊销记录
+        $lockHandle = @fopen($file . '.lock', 'c');
+        if ($lockHandle !== false) {
+            flock($lockHandle, LOCK_EX);
         }
-        if (!@rename($temp, $file)) {
-            @unlink($temp);
-            return false;
+        try {
+            $data = self::read();
+            foreach ($data as $key => $value) {
+                if ((int) $value <= $now) {
+                    unset($data[$key]);
+                }
+            }
+            $data[$jti] = (int) $exp;
+            if (count($data) > self::MAX_ITEMS) {
+                asort($data);
+                $data = array_slice($data, -self::MAX_ITEMS, null, true);
+            }
+
+            $json = json_encode($data);
+            if ($json === false) {
+                return false;
+            }
+
+            $temp = $file . '.' . bin2hex(random_bytes(4)) . '.tmp';
+            if (@file_put_contents($temp, $json, LOCK_EX) === false) {
+                return false;
+            }
+            if (!@rename($temp, $file)) {
+                @unlink($temp);
+                return false;
+            }
+            return true;
+        } finally {
+            if ($lockHandle !== false) {
+                flock($lockHandle, LOCK_UN);
+                fclose($lockHandle);
+            }
         }
-        return true;
     }
 }

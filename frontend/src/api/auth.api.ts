@@ -3,8 +3,10 @@
  * 对接后端 /api/auth/* 路由
  */
 
+import axios from 'axios';
 import { get, post } from './request';
-import type { LoginRequest, LoginResponse } from '@/types/api';
+import { runtimeConfig } from '@/config/runtime';
+import type { LoginRequest, LoginResponse, RefreshTokenResponse } from '@/types/api';
 import type { UserInfo } from '@/types';
 
 /** 当前用户信息响应 */
@@ -28,15 +30,38 @@ export function login(data: LoginRequest): Promise<LoginResponse> {
  * @param refreshToken 刷新令牌
  * @returns 新的 Access Token
  */
-export function refreshToken(refreshToken: string): Promise<{ token: string }> {
-  return post<{ token: string }>('/auth/refresh', { refreshToken });
+export function refreshToken(refreshTokenValue: string): Promise<RefreshTokenResponse> {
+  return post<RefreshTokenResponse>('/auth/refresh', { refreshToken: refreshTokenValue });
 }
 
 /**
- * 用户登出
+ * 用户登出（吊销当前 Access Token 与 Refresh Token）
+ * 使用独立 axios 实例发起，避免 401 时触发自动刷新拦截器导致令牌轮换后又漏吊销；
+ * 登出属于尽力而为操作，网络/鉴权失败不向调用方抛错，保证本地登录态一定能清理。
  */
-export function logout(): Promise<void> {
-  return post<void>('/auth/logout');
+export async function logout(
+  refreshTokenValue?: string,
+  accessToken?: string,
+): Promise<void> {
+  if (!refreshTokenValue && !accessToken) {
+    return;
+  }
+  const headers: Record<string, string> = {};
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  }
+  const body: Record<string, string> = {};
+  if (refreshTokenValue) {
+    body.refreshToken = refreshTokenValue;
+  }
+  try {
+    await axios.post(`${runtimeConfig.apiBaseUrl}/auth/logout`, body, {
+      headers,
+      timeout: 5000,
+    });
+  } catch {
+    // 尽力吊销：即使服务端不可达，调用方也会继续清理本地认证信息
+  }
 }
 
 /**

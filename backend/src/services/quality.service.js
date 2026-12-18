@@ -2,9 +2,31 @@
  * MES 系统 - 质量管理服务层
  * 功能：检验记录 CRUD（含检验项明细事务创建）、不良品 CRUD（含处理方式更新）
  * 检验结果自动判定逻辑：所有检验项 pass → pass；任意 fail → fail；否则 → concession
+ *
+ * 与工单流转联动：
+ *  - 检验不合格：工单自动进入「隔离评审」状态（quarantined）；
+ *  - 不良品评审为返工：隔离评审中的工单批准返工，退回「工序执行」（in_progress），返工次数 +1；
+ *  - 不良品评审为让步接收：隔离评审中的工单转入「检验确认」（inspecting）；
+ *  - 不良品评审为报废：登记报废数量（scrapQty 累加）。
  */
 
 const { prisma } = require('../config/database');
+const { runExclusive } = require('../utils/mutex');
+
+/** 允许被检验结果触发隔离的工单状态 */
+const QUARANTINE_FROM_STATUSES = ['in_progress', 'inspecting', 'quarantined'];
+
+/**
+ * 构造带 HTTP 状态码的业务异常
+ * @param {string} message - 错误信息
+ * @param {number} statusCode - HTTP 状态码
+ * @returns {Error}
+ */
+function createBusinessError(message, statusCode) {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  return error;
+}
 
 /**
  * 根据检验项列表自动判定检验总结果
@@ -145,54 +167,76 @@ async function getInspectionById(id) {
 /**
  * 创建检验记录（含检验项明细），使用事务
  * 自动判定检验结果：根据各检验项的 result 字段
+ * 结果联动：不合格时把执行中/待检验的工单转入「隔离评审」状态
  * @param {object} data - 检验数据（含 items 数组）
  * @param {number} inspectorId - 检验员 ID（从 req.user 获取）
  * @returns {Promise<object>} 创建后的检验记录
  * @throws {Error} 工单不存在
  */
 async function createInspection(data, inspectorId) {
-  // 验证工单存在
-  const workOrder = await prisma.workOrder.findUnique({
-    where: { id: data.workOrderId },
-  });
-  if (!workOrder) {
-    const error = new Error('关联工单不存在');
-    error.statusCode = 404;
-    throw error;
-  }
-
-  // 自动判定检验结果
-  const result = determineInspectionResult(data.items);
-
-  // 使用事务：创建检验记录 + 检验项明细
-  const inspection = await prisma.$transaction(async (tx) => {
-    const created = await tx.qualityInspection.create({
-      data: {
-        workOrderId: data.workOrderId,
-        inspectionType: data.inspectionType,
-        inspectorId: inspectorId || null,
-        result,
-        remark: data.remark || '',
-        items: {
-          create: data.items.map((item) => ({
-            itemName: item.itemName,
-            standardValue: item.standardValue,
-            actualValue: item.actualValue,
-            unit: item.unit || '',
-            result: item.result || 'pass',
-            remark: item.remark || '',
-          })),
-        },
-      },
-      include: {
-        items: true,
-      },
+  return runExclusive(`work-order:${data.workOrderId}`, async () => {
+    // 验证工单存在
+    const workOrder = await prisma.workOrder.findUnique({
+      where: { id: data.workOrderId },
     });
+    if (!workOrder) {
+      throw createBusinessError('关联工单不存在', 404);
+    }
 
-    return created;
+    // 自动判定检验结果
+    const result = determineInspectionResult(data.items);
+
+    // 使用事务：创建检验记录 + 检验项明细 + 不合格隔离工单
+    return prisma.$transaction(async (tx) => {
+      const created = await tx.qualityInspection.create({
+        data: {
+          workOrderId: data.workOrderId,
+          inspectionType: data.inspectionType,
+          inspectorId: inspectorId || null,
+          result,
+          remark: data.remark || '',
+          items: {
+            create: data.items.map((item) => ({
+              itemName: item.itemName,
+              standardValue: item.standardValue,
+              actualValue: item.actualValue,
+              unit: item.unit || '',
+              result: item.result || 'pass',
+              remark: item.remark || '',
+            })),
+          },
+        },
+        include: {
+          items: true,
+        },
+      });
+
+      // 检验不合格：工单隔离，进入异常处理（隔离与评审）
+      if (
+        result === 'fail' &&
+        QUARANTINE_FROM_STATUSES.includes(workOrder.status) &&
+        workOrder.status !== 'quarantined'
+      ) {
+        const updated = await tx.workOrder.updateMany({
+          where: { id: workOrder.id, status: workOrder.status },
+          data: { status: 'quarantined' },
+        });
+        if (updated.count > 0) {
+          await tx.workOrderStatusLog.create({
+            data: {
+              workOrderId: workOrder.id,
+              fromStatus: workOrder.status,
+              toStatus: 'quarantined',
+              operatorId: inspectorId || null,
+              remark: `检验不合格，隔离评审（检验记录 #${created.id}）`,
+            },
+          });
+        }
+      }
+
+      return created;
+    });
   });
-
-  return inspection;
 }
 
 /**
@@ -366,7 +410,10 @@ async function createDefect(data) {
 }
 
 /**
- * 处理不良品（更新处理方式）
+ * 处理不良品（更新处理方式 + 联动工单流转）
+ *  - 返工（rework）：隔离评审/待检验工单批准返工 → 回到工序执行（in_progress），返工次数 +1
+ *  - 让步（concession）：隔离评审工单转入检验确认（inspecting），可按合格确认完工
+ *  - 报废（scrap）：登记报废数量（工单 scrapQty 累加）
  * @param {number} id - 不良品记录 ID
  * @param {object} data - 更新数据（handlingMethod, remark）
  * @param {number} handlerId - 处理人 ID（从 req.user 获取）
@@ -374,36 +421,102 @@ async function createDefect(data) {
  * @throws {Error} 不良品记录不存在 / 已处理
  */
 async function updateDefect(id, data, handlerId) {
-  const existing = await prisma.defectRecord.findUnique({ where: { id } });
-  if (!existing) {
-    const error = new Error('不良品记录不存在');
-    error.statusCode = 404;
-    throw error;
+  const initial = await prisma.defectRecord.findUnique({ where: { id } });
+  if (!initial) {
+    throw createBusinessError('不良品记录不存在', 404);
   }
 
-  if (existing.handlingMethod) {
-    const error = new Error('该不良品已处理，不可重复处理');
-    error.statusCode = 400;
-    throw error;
-  }
+  return runExclusive(`work-order:${initial.workOrderId}`, async () => {
+    return prisma.$transaction(async (tx) => {
+      const existing = await tx.defectRecord.findUnique({ where: { id } });
+      if (!existing) {
+        throw createBusinessError('不良品记录不存在', 404);
+      }
+      if (existing.handlingMethod) {
+        throw createBusinessError('该不良品已处理，不可重复处理', 400);
+      }
 
-  const updateData = {};
-  if (data.handlingMethod !== undefined) {
-    updateData.handlingMethod = data.handlingMethod;
-  }
-  if (data.remark !== undefined) {
-    updateData.remark = data.remark;
-  }
-  // 设置处理人和处理时间
-  updateData.handledBy = handlerId || null;
-  updateData.handledAt = new Date();
+      const updateData = {};
+      if (data.handlingMethod !== undefined) {
+        updateData.handlingMethod = data.handlingMethod;
+      }
+      if (data.remark !== undefined) {
+        updateData.remark = data.remark;
+      }
+      updateData.handledBy = handlerId || null;
+      updateData.handledAt = new Date();
 
-  const defect = await prisma.defectRecord.update({
-    where: { id },
-    data: updateData,
+      const defect = await tx.defectRecord.update({
+        where: { id },
+        data: updateData,
+      });
+
+      const workOrder = await tx.workOrder.findUnique({
+        where: { id: existing.workOrderId },
+      });
+      if (workOrder) {
+        const method = data.handlingMethod;
+
+        if (method === 'scrap') {
+          // 决定报废：登记报废数量
+          await tx.workOrder.update({
+            where: { id: workOrder.id },
+            data: { scrapQty: { increment: existing.quantity } },
+          });
+        }
+
+        if (
+          method === 'rework' &&
+          (workOrder.status === 'quarantined' || workOrder.status === 'inspecting')
+        ) {
+          // 批准返工：退回工序执行，返工次数 +1
+          const fromStatus = workOrder.status;
+          const updated = await tx.workOrder.updateMany({
+            where: { id: workOrder.id, status: fromStatus },
+            data: {
+              status: 'in_progress',
+              reworkCount: { increment: 1 },
+              actualStart: workOrder.actualStart || new Date(),
+            },
+          });
+          if (updated.count > 0) {
+            await tx.workOrderStatusLog.create({
+              data: {
+                workOrderId: workOrder.id,
+                fromStatus,
+                toStatus: 'in_progress',
+                operatorId: handlerId || null,
+                remark: `批准返工，退回工序执行：${existing.defectType} × ${existing.quantity}${
+                  data.remark ? `（${data.remark}）` : ''
+                }`,
+              },
+            });
+          }
+        }
+
+        if (method === 'concession' && workOrder.status === 'quarantined') {
+          // 让步接收：转回检验确认，后续可按合格确认完工
+          const updated = await tx.workOrder.updateMany({
+            where: { id: workOrder.id, status: 'quarantined' },
+            data: { status: 'inspecting' },
+          });
+          if (updated.count > 0) {
+            await tx.workOrderStatusLog.create({
+              data: {
+                workOrderId: workOrder.id,
+                fromStatus: 'quarantined',
+                toStatus: 'inspecting',
+                operatorId: handlerId || null,
+                remark: `让步接收，转检验确认：${existing.defectType} × ${existing.quantity}`,
+              },
+            });
+          }
+        }
+      }
+
+      return defect;
+    });
   });
-
-  return defect;
 }
 
 /**

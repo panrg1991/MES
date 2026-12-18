@@ -4,6 +4,7 @@
  */
 
 import { useState, useCallback } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   Table,
@@ -67,6 +68,11 @@ function InspectionList() {
   const { message } = App.useApp();
   const queryClient = useQueryClient();
   const hasPermission = useAuthStore((s) => s.hasPermission);
+  const [searchParams] = useSearchParams();
+  /** 工单详情跳转时带入的工单 ID（预选并在列表过滤） */
+  const routeWorkOrderId = searchParams.get('workOrderId')
+    ? Number(searchParams.get('workOrderId'))
+    : undefined;
 
   const [queryParams, setQueryParams] = useState<InspectionQueryParams>({
     page: 1,
@@ -74,9 +80,10 @@ function InspectionList() {
     keyword: '',
     result: undefined,
     inspectionType: undefined,
+    workOrderId: routeWorkOrderId,
   });
 
-  const [formVisible, setFormVisible] = useState(false);
+  const [formVisible, setFormVisible] = useState(Boolean(routeWorkOrderId));
 
   // ==================== 数据查询 ====================
 
@@ -303,10 +310,13 @@ function InspectionList() {
 
       <InspectionForm
         visible={formVisible}
+        initialWorkOrderId={routeWorkOrderId}
         onClose={() => setFormVisible(false)}
-        onSuccess={() =>
-          queryClient.invalidateQueries({ queryKey: ['inspections'] })
-        }
+        onSuccess={() => {
+          queryClient.invalidateQueries({ queryKey: ['inspections'] });
+          queryClient.invalidateQueries({ queryKey: ['workOrder'] });
+          queryClient.invalidateQueries({ queryKey: ['workOrders'] });
+        }}
       />
     </div>
   );

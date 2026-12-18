@@ -9,6 +9,31 @@ const bcrypt = require('bcryptjs');
 
 const prisma = new PrismaClient();
 
+/** 是否为生产环境 */
+const isProduction = process.env.NODE_ENV === 'production';
+
+/**
+ * 解析初始密码：优先读取环境变量；生产环境禁止回退到弱默认密码
+ * @param {string} envName 环境变量名
+ * @param {string} devDefault 开发/测试环境默认密码
+ * @returns {string} 初始密码
+ */
+function resolveInitialPassword(envName, devDefault) {
+  const configured = process.env[envName];
+  if (configured !== undefined && configured !== '') {
+    if (isProduction && configured.length < 8) {
+      throw new Error(`生产环境 ${envName} 长度至少为 8 位`);
+    }
+    return configured;
+  }
+  if (isProduction) {
+    throw new Error(
+      `生产环境首次初始化必须通过环境变量 ${envName} 指定初始密码，禁止使用默认弱口令`,
+    );
+  }
+  return devDefault;
+}
+
 /**
  * 生成权限定义数据
  * 数据来源：P0 权限清单 + mes-prd-p1.md §5 新增 50 项权限（14 菜单 + 36 按钮）
@@ -80,6 +105,11 @@ function getPermissionDefinitions() {
     // ---- P1-04 质量追溯（2 项：1 菜单 + 1 按钮，只读聚合仅需 view）----
     { name: '质量追溯', code: 'quality:traceability', type: 'menu', path: '/quality/traceability', sort: 3, parentCode: 'quality' },
     { name: '查看追溯', code: 'quality:traceability:view', type: 'button', path: '', sort: 1, parentCode: 'quality:traceability' },
+
+    // ---- 工艺数据采集（3 项：1 菜单 + 2 按钮，采集数据上传与展示）----
+    { name: '工艺数据', code: 'quality:process', type: 'menu', path: '/quality/process-data', sort: 4, parentCode: 'quality' },
+    { name: '查看工艺数据', code: 'quality:process:view', type: 'button', path: '', sort: 1, parentCode: 'quality:process' },
+    { name: '上传工艺数据', code: 'quality:process:upload', type: 'button', path: '', sort: 2, parentCode: 'quality:process' },
 
     // ==================== 物料管理 ====================
     { name: '物料管理', code: 'material', type: 'menu', path: '/material/items', sort: 5, parentId: null },
@@ -352,6 +382,8 @@ async function main() {
     'equipment:breakdown:view',
     'quality:traceability',
     'quality:traceability:view',
+    'quality:process',
+    'quality:process:view',
     'personnel:schedule:view',
     'personnel:workhours:create',
     'personnel:workhours:view',
@@ -408,12 +440,17 @@ async function main() {
   );
 
   // 4. 创建管理员账号
+  // 安全说明：仅在账号不存在时写入初始密码；重复执行 seed 不覆盖已修改的密码，
+  //          避免运维改密后重新执行初始化脚本把管理员密码重置回默认值。
   console.log('[4/6] 创建管理员账号...');
-  const adminPasswordHash = bcrypt.hashSync('admin123', 10);
+  const initialAdminPassword = resolveInitialPassword(
+    'ADMIN_INITIAL_PASSWORD',
+    'admin123',
+  );
+  const adminPasswordHash = bcrypt.hashSync(initialAdminPassword, 10);
   const adminUser = await prisma.user.upsert({
     where: { username: 'admin' },
     update: {
-      passwordHash: adminPasswordHash,
       name: '系统管理员',
       department: '信息中心',
       status: true,
@@ -426,14 +463,17 @@ async function main() {
       status: true,
     },
   });
-  console.log(`  - 管理员账号: admin / admin123 (ID: ${adminUser.id})`);
+  console.log(`  - 管理员账号: admin（初始密码仅在首次创建时写入，ID: ${adminUser.id}）`);
 
   // 创建示例操作员账号
-  const operatorPasswordHash = bcrypt.hashSync('operator123', 10);
+  const initialOperatorPassword = resolveInitialPassword(
+    'OPERATOR_INITIAL_PASSWORD',
+    'operator123',
+  );
+  const operatorPasswordHash = bcrypt.hashSync(initialOperatorPassword, 10);
   const operatorUser = await prisma.user.upsert({
     where: { username: 'operator' },
     update: {
-      passwordHash: operatorPasswordHash,
       name: '张操作',
       department: '生产一车间',
       status: true,
@@ -446,7 +486,7 @@ async function main() {
       status: true,
     },
   });
-  console.log(`  - 操作员账号: operator / operator123 (ID: ${operatorUser.id})\n`);
+  console.log(`  - 操作员账号: operator（初始密码仅在首次创建时写入，ID: ${operatorUser.id}）\n`);
 
   // 5. 关联用户角色
   console.log('[5/6] 关联用户角色...');
@@ -574,10 +614,9 @@ async function main() {
   }
 
   console.log('\n========== MES 系统数据种子完成 ==========');
-  console.log('\n默认账号:');
-  console.log('  管理员: admin / admin123');
-  console.log('  操作员: operator / operator123');
-  console.log('\n请及时修改默认密码！');
+  console.log('\n默认账号（仅首次创建时使用默认密码，请及时修改！）:');
+  console.log('  管理员: admin');
+  console.log('  操作员: operator');
 }
 
 main()

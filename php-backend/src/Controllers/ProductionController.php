@@ -5,14 +5,157 @@
 
 class ProductionController
 {
-    /** @var array<string,array<int,string>> 工单状态机 */
+    /** @var array<string,array<int,string>> 工单状态机（与 Node 后端保持一致） */
     private static $transitions = array(
-        'pending' => array('in_progress', 'closed'),
-        'in_progress' => array('paused', 'completed', 'closed'),
+        'pending' => array('dispatched', 'in_progress', 'closed'),
+        'dispatched' => array('in_progress', 'closed'),
+        'in_progress' => array('paused', 'inspecting', 'completed', 'closed'),
         'paused' => array('in_progress', 'closed'),
+        'inspecting' => array('completed', 'in_progress', 'quarantined', 'closed'),
+        'quarantined' => array('in_progress', 'inspecting', 'closed'),
         'completed' => array('closed'),
         'closed' => array(),
     );
+
+    /**
+     * 校验任务派工信息（班组 · 工位 · 设备）
+     * @param array<string,mixed> $existing 现有工单
+     * @param array<string,mixed> $body 请求体
+     * @return array<string,mixed> { team, workstation, equipmentId }
+     */
+    private static function resolveDispatch($existing, $body)
+    {
+        $team = array_key_exists('team', $body) && $body['team'] !== null
+            ? trim((string) $body['team'])
+            : trim((string) $existing['team']);
+        $workstation = array_key_exists('workstation', $body) && $body['workstation'] !== null
+            ? trim((string) $body['workstation'])
+            : trim((string) $existing['workstation']);
+        $rawEquipment = array_key_exists('equipmentId', $body)
+            ? $body['equipmentId']
+            : $existing['equipmentId'];
+        $equipmentId = ($rawEquipment === null || $rawEquipment === '' || $rawEquipment === false)
+            ? null
+            : (int) $rawEquipment;
+
+        if ($team === '') {
+            throw new HttpException('请填写派工班组', 400);
+        }
+        if ($workstation === '') {
+            throw new HttpException('请填写派工工位', 400);
+        }
+        if ($equipmentId === null || $equipmentId <= 0) {
+            throw new HttpException('请选择派工设备', 400);
+        }
+        $equipment = Db::one(
+            'SELECT id, code, name, status FROM equipment WHERE id = ?',
+            array($equipmentId)
+        );
+        if ($equipment === null) {
+            throw new HttpException('派工设备不存在', 404);
+        }
+        if ($equipment['status'] === 'fault' || $equipment['status'] === 'stopped') {
+            throw new HttpException(
+                '设备「' . $equipment['name'] . '」当前'
+                . ($equipment['status'] === 'fault' ? '故障' : '停机') . '，无法派工',
+                400
+            );
+        }
+        return array('team' => $team, 'workstation' => $workstation, 'equipmentId' => $equipmentId);
+    }
+
+    /**
+     * 开工准备检查（物料 · 工艺 · 设备状态）
+     * @param array<string,mixed> $order 工单
+     * @param int|null $equipmentId 派工设备 ID
+     * @return array<string,mixed> { ok, errors, warnings }
+     */
+    private static function evaluateStartReadiness($order, $equipmentId)
+    {
+        $errors = array();
+        $warnings = array();
+
+        $bom = Db::one(
+            'SELECT id FROM boms WHERE productCode = ? AND status = 1 ORDER BY id DESC LIMIT 1',
+            array($order['productCode'])
+        );
+        if ($bom === null) {
+            $anyBom = Db::one(
+                'SELECT id FROM boms WHERE productCode = ? LIMIT 1',
+                array($order['productCode'])
+            );
+            if ($anyBom !== null) {
+                $errors[] = '工艺/BOM 未启用：产品「' . $order['productCode'] . '」的 BOM 均为停用状态';
+            } else {
+                $warnings[] = '未配置 BOM，跳过物料库存校验';
+            }
+        } else {
+            $items = Db::all(
+                'SELECT bi.quantity AS bomQty, m.id AS materialId, m.name AS materialName,'
+                . ' COALESCE(i.quantity, 0) AS available'
+                . ' FROM bom_items bi JOIN materials m ON m.id = bi.materialId'
+                . ' LEFT JOIN inventory i ON i.materialId = m.id'
+                . ' WHERE bi.bomId = ?',
+                array((int) $bom['id'])
+            );
+            foreach ($items as $item) {
+                $required = (float) $item['bomQty'] * (int) $order['quantity'];
+                $available = (float) $item['available'];
+                if ($available < $required) {
+                    $errors[] = '物料「' . ($item['materialName'] ?: $item['materialId'])
+                        . '」库存不足：需求 ' . (0 + $required) . '，可用 ' . (0 + $available);
+                }
+            }
+        }
+
+        if ($equipmentId !== null) {
+            $equipment = Db::one(
+                'SELECT id, name, status FROM equipment WHERE id = ?',
+                array((int) $equipmentId)
+            );
+            if ($equipment === null) {
+                $errors[] = '派工设备不存在';
+            } elseif ($equipment['status'] === 'fault' || $equipment['status'] === 'stopped') {
+                $errors[] = '设备「' . $equipment['name'] . '」当前'
+                    . ($equipment['status'] === 'fault' ? '故障' : '停机') . '，无法开工';
+            }
+        } else {
+            $warnings[] = '未指定派工设备';
+        }
+
+        return array('ok' => count($errors) === 0, 'errors' => $errors, 'warnings' => $warnings);
+    }
+
+    /**
+     * 校验检验确认结果是否允许完工
+     * @param int $workOrderId 工单 ID
+     * @return void
+     */
+    private static function assertQualityConfirmed($workOrderId)
+    {
+        $latest = Db::one(
+            'SELECT result FROM quality_inspections WHERE workOrderId = ?'
+            . ' ORDER BY inspectionTime DESC, id DESC LIMIT 1',
+            array($workOrderId)
+        );
+        if ($latest === null) {
+            throw new HttpException('尚无检验确认记录，请先完成检验确认后再合格完工', 400);
+        }
+        if (in_array($latest['result'], array('pass', 'concession'), true)) {
+            return;
+        }
+        $concession = Db::one(
+            'SELECT id FROM defect_records WHERE workOrderId = ? AND handlingMethod = ? LIMIT 1',
+            array($workOrderId, 'concession')
+        );
+        if ($latest['result'] === 'fail' && $concession !== null) {
+            return;
+        }
+        throw new HttpException(
+            '最新检验结果为不合格，需完成隔离评审（返工并重新检验，或办理让步接收/报废）后再确认完工',
+            400
+        );
+    }
 
     /**
      * 计算进度百分比
@@ -65,14 +208,40 @@ class ProductionController
                 'code' => $row['workshopCode'],
             );
         }
-        unset($row['workshopName'], $row['workshopCode']);
+        $equipment = null;
+        if (isset($row['equipmentCode']) && $row['equipmentCode'] !== null) {
+            $equipment = array(
+                'id' => (int) $row['equipmentId'],
+                'code' => $row['equipmentCode'],
+                'name' => $row['equipmentName'],
+                'status' => $row['equipmentStatus'],
+            );
+        }
+        unset(
+            $row['workshopName'],
+            $row['workshopCode'],
+            $row['equipmentCode'],
+            $row['equipmentName'],
+            $row['equipmentStatus']
+        );
 
         $row['id'] = (int) $row['id'];
         $row['quantity'] = (int) $row['quantity'];
         $row['completedQty'] = (int) $row['completedQty'];
         $row['defectQty'] = (int) $row['defectQty'];
+        $row['scrapQty'] = isset($row['scrapQty']) ? (int) $row['scrapQty'] : 0;
+        $row['reworkCount'] = isset($row['reworkCount']) ? (int) $row['reworkCount'] : 0;
         $row['workshopId'] = $row['workshopId'] === null ? null : (int) $row['workshopId'];
+        $row['equipmentId'] = isset($row['equipmentId']) && $row['equipmentId'] !== null
+            ? (int) $row['equipmentId'] : null;
+        if (!isset($row['team']) || $row['team'] === null) {
+            $row['team'] = '';
+        }
+        if (!isset($row['workstation']) || $row['workstation'] === null) {
+            $row['workstation'] = '';
+        }
         $row['workshop'] = $workshop;
+        $row['equipment'] = $equipment;
         if ($withProgress) {
             $row['progress'] = self::progress($row['completedQty'], $row['quantity']);
         } else {
@@ -117,7 +286,10 @@ class ProductionController
         $keyword = Http::query('keyword');
         $status = Http::query('status');
         $priority = Http::query('priority');
-        Validate::queryEnum('status', array('pending', 'in_progress', 'paused', 'completed', 'closed'));
+        Validate::queryEnum('status', array(
+            'pending', 'dispatched', 'in_progress', 'inspecting',
+            'quarantined', 'paused', 'completed', 'closed',
+        ));
         Validate::queryEnum('priority', array('low', 'medium', 'high', 'urgent'));
 
         $where = array();
@@ -141,8 +313,10 @@ class ProductionController
 
         $total = (int) Db::val('SELECT COUNT(*) FROM work_orders wo' . $whereSql, $bind);
         $rows = Db::all(
-            'SELECT wo.*, w.name AS workshopName, w.code AS workshopCode'
+            'SELECT wo.*, w.name AS workshopName, w.code AS workshopCode,'
+            . ' e.code AS equipmentCode, e.name AS equipmentName, e.status AS equipmentStatus'
             . ' FROM work_orders wo LEFT JOIN workshops w ON w.id = wo.workshopId'
+            . ' LEFT JOIN equipment e ON e.id = wo.equipmentId'
             . $whereSql . ' ORDER BY wo.createdAt DESC LIMIT ' . $pageSize
             . ' OFFSET ' . (($page - 1) * $pageSize),
             $bind,
@@ -165,8 +339,10 @@ class ProductionController
     {
         $id = (int) $params['id'];
         $row = Db::one(
-            'SELECT wo.*, w.name AS workshopName, w.code AS workshopCode'
+            'SELECT wo.*, w.name AS workshopName, w.code AS workshopCode,'
+            . ' e.code AS equipmentCode, e.name AS equipmentName, e.status AS equipmentStatus'
             . ' FROM work_orders wo LEFT JOIN workshops w ON w.id = wo.workshopId'
+            . ' LEFT JOIN equipment e ON e.id = wo.equipmentId'
             . ' WHERE wo.id = ?',
             array($id),
             'work_orders'
@@ -232,8 +408,14 @@ class ProductionController
             'quantity' => (int) $body['quantity'],
             'completedQty' => 0,
             'defectQty' => 0,
+            'scrapQty' => 0,
+            'reworkCount' => 0,
             'status' => 'pending',
             'workshopId' => !empty($body['workshopId']) ? (int) $body['workshopId'] : null,
+            'team' => '',
+            'workstation' => '',
+            'equipmentId' => null,
+            'preparedAt' => null,
             'priority' => isset($body['priority']) && $body['priority'] !== ''
                 ? $body['priority'] : 'medium',
             'planStart' => isset($body['planStart']) ? Db::dateParam($body['planStart']) : null,
@@ -354,8 +536,11 @@ class ProductionController
         $id = (int) $params['id'];
         $body = Http::body();
         Validate::run($body, array(
-            'toStatus' => 'required|in:pending,in_progress,paused,completed,closed',
+            'toStatus' => 'required|in:pending,dispatched,in_progress,inspecting,quarantined,paused,completed,closed',
             'remark' => 'string|max:500',
+            'team' => 'string|max:100',
+            'workstation' => 'string|max:100',
+            'equipmentId' => 'int',
         ));
 
         $current = Auth::user();
@@ -363,7 +548,7 @@ class ProductionController
         $toStatus = (string) $body['toStatus'];
         $remark = isset($body['remark']) ? (string) $body['remark'] : '';
 
-        $order = Db::tx(function () use ($id, $toStatus, $remark, $operatorId) {
+        $order = Db::tx(function () use ($id, $toStatus, $remark, $operatorId, $body) {
             $existing = Db::one('SELECT * FROM work_orders WHERE id = ?', array($id));
             if ($existing === null) {
                 throw new HttpException('工单不存在', 404);
@@ -379,11 +564,60 @@ class ProductionController
 
             $now = Db::nowParam();
             $data = array('status' => $toStatus, 'updatedAt' => $now);
-            if ($fromStatus === 'pending' && $toStatus === 'in_progress') {
-                $data['actualStart'] = $now;
+            $logRemark = $remark;
+
+            // 任务派工：校验并写入班组 / 工位 / 设备
+            if ($toStatus === 'dispatched') {
+                $dispatch = self::resolveDispatch($existing, $body);
+                $data['team'] = $dispatch['team'];
+                $data['workstation'] = $dispatch['workstation'];
+                $data['equipmentId'] = $dispatch['equipmentId'];
             }
+
+            // 开工准备 / 返工回工序执行
+            if ($toStatus === 'in_progress') {
+                $firstStart = $fromStatus === 'pending' || $fromStatus === 'dispatched';
+                if ($firstStart) {
+                    $equipmentId = $existing['equipmentId'] === null
+                        ? null : (int) $existing['equipmentId'];
+                    $readiness = self::evaluateStartReadiness($existing, $equipmentId);
+                    if (!$readiness['ok']) {
+                        throw new HttpException(
+                            '开工准备检查未通过：' . implode('；', $readiness['errors']),
+                            400
+                        );
+                    }
+                    $data['preparedAt'] = $now;
+                    if (empty($existing['actualStart'])) {
+                        $data['actualStart'] = $now;
+                    }
+                    $parts = array('开工准备检查通过（物料/工艺/设备）');
+                    if (count($readiness['warnings']) > 0) {
+                        $parts[] = '提示：' . implode('；', $readiness['warnings']);
+                    }
+                    if ($remark !== '') {
+                        $parts[] = $remark;
+                    }
+                    $logRemark = implode('；', $parts);
+                } elseif ($fromStatus === 'inspecting' || $fromStatus === 'quarantined') {
+                    $data['reworkCount'] = (int) $existing['reworkCount'] + 1;
+                    $logRemark = '批准返工，退回工序执行' . ($remark !== '' ? '；' . $remark : '');
+                } elseif (empty($existing['actualStart'])) {
+                    $data['actualStart'] = $now;
+                }
+            }
+
+            if ($toStatus === 'inspecting' && $logRemark === '') {
+                $logRemark = '提交检验确认';
+            }
+
             if ($toStatus === 'completed') {
+                self::assertQualityConfirmed($id);
                 $data['actualEnd'] = $now;
+            }
+
+            if ($toStatus === 'closed' && $fromStatus === 'quarantined' && $logRemark === '') {
+                $logRemark = '隔离评审决定报废/关闭工单';
             }
 
             $affected = Db::update(
@@ -402,7 +636,7 @@ class ProductionController
                 'toStatus' => $toStatus,
                 'operatorId' => $operatorId,
                 'changedAt' => $now,
-                'remark' => $remark,
+                'remark' => $logRemark,
             ));
 
             return Db::one('SELECT * FROM work_orders WHERE id = ?', array($id), 'work_orders');
@@ -504,6 +738,24 @@ class ProductionController
                     'remark' => $remark,
                     'requestId' => $requestId,
                 ));
+
+                // 报工不良数量自动登记不良品记录（待隔离与评审）
+                if ($defectQty > 0) {
+                    Db::insert('defect_records', array(
+                        'workOrderId' => $workOrderId,
+                        'equipmentId' => $order['equipmentId'] === null
+                            ? null : (int) $order['equipmentId'],
+                        'defectType' => '报工不良',
+                        'defectReason' => $remark !== '' ? $remark : '生产报工登记的不良品',
+                        'quantity' => $defectQty,
+                        'handlingMethod' => null,
+                        'handledBy' => null,
+                        'handledAt' => null,
+                        'remark' => $remark,
+                        'createdAt' => $now,
+                        'updatedAt' => $now,
+                    ));
+                }
 
                 $created = Db::one(
                     'SELECT * FROM production_reports WHERE id = ?',

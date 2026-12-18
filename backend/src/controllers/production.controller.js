@@ -108,13 +108,14 @@ async function deleteWorkOrder(req, res, next) {
 async function transitionStatus(req, res, next) {
   try {
     const { id } = req.params;
-    const { toStatus, remark } = req.body;
+    const { toStatus, remark, team, workstation, equipmentId } = req.body;
     const operatorId = req.user?.userId;
     const order = await productionService.transitionStatus(
       Number(id),
       toStatus,
       operatorId,
       remark,
+      { team, workstation, equipmentId },
     );
     return sendSuccess(res, order, '状态流转成功');
   } catch (error) {

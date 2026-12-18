@@ -28,7 +28,12 @@ const SKIP_PATHS = new Set(['/api/health']);
  */
 function requestContext(req, res, next) {
   const incomingId = req.get('X-Request-Id');
-  req.id = incomingId && incomingId.length <= 64 ? incomingId : randomUUID();
+  // 仅接受短的安全字符集，避免日志/响应头注入与超长输入
+  const validIncomingId =
+    typeof incomingId === 'string' && /^[A-Za-z0-9._-]{1,64}$/.test(incomingId)
+      ? incomingId
+      : null;
+  req.id = validIncomingId || randomUUID();
   res.setHeader('X-Request-Id', req.id);
 
   // 测试环境保持安静，但仍保留 requestId 能力

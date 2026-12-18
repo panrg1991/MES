@@ -66,6 +66,7 @@ const MaintenancePlan = lazy(
 const BreakdownList = lazy(() => import('@/pages/equipment/BreakdownList'));
 // 质量管理（T09）
 const Traceability = lazy(() => import('@/pages/quality/Traceability'));
+const ProcessDataList = lazy(() => import('@/pages/quality/ProcessDataList'));
 // 物料管理（T09）
 const BatchManagement = lazy(
   () => import('@/pages/material/BatchManagement'),
@@ -204,6 +205,11 @@ function AppRouter() {
           <Route
             path="/quality/traceability"
             element={guarded('quality:traceability', <Traceability />)}
+          />
+          {/* 质量管理 - 工艺数据采集（外部采集系统上传数据展示与工单关联） */}
+          <Route
+            path="/quality/process-data"
+            element={guarded('quality:process', <ProcessDataList />)}
           />
 
           {/* 物料管理（P1-07 / P1-08，T09 替换页面内容） */}

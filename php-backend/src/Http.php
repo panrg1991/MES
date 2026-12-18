@@ -71,18 +71,20 @@ class Http
 
     /**
      * CORS 头
+     * 安全说明：认证依赖 Authorization Bearer Token，不使用 Cookie；
+     * 通配符模式下只返回字面量 `*`，不反射任意 Origin，也不下发 Allow-Credentials。
      * @return void
      */
     private static function applyCors()
     {
-        $origin = isset($_SERVER['HTTP_ORIGIN']) ? $_SERVER['HTTP_ORIGIN'] : '';
+        $origin = isset($_SERVER['HTTP_ORIGIN']) ? (string) $_SERVER['HTTP_ORIGIN'] : '';
         $origins = Config::corsOrigins();
-        if ($origin !== '') {
-            if (in_array('*', $origins, true) || in_array($origin, $origins, true)) {
-                header('Access-Control-Allow-Origin: ' . $origin);
-                header('Vary: Origin');
-                header('Access-Control-Allow-Credentials: true');
-            }
+        $allowAll = in_array('*', $origins, true);
+        if ($allowAll) {
+            header('Access-Control-Allow-Origin: *');
+        } elseif ($origin !== '' && in_array($origin, $origins, true)) {
+            header('Access-Control-Allow-Origin: ' . $origin);
+            header('Vary: Origin');
         }
         header('Access-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS');
         header('Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With');
@@ -228,13 +230,28 @@ class Http
      */
     public static function clientIp()
     {
-        $trust = strtolower((string) Config::get('TRUST_PROXY', 'false'));
+        $remote = isset($_SERVER['REMOTE_ADDR']) ? (string) $_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+        $trust = strtolower(trim((string) Config::get('TRUST_PROXY', 'false')));
         if ($trust !== '' && $trust !== 'false' && $trust !== '0'
             && isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-            $parts = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR']);
-            return trim($parts[0]);
+            // 取 X-Forwarded-For 最后一个合法 IP：代理通常把真实客户端追加在末尾，
+            // 避免攻击者伪造首个 XFF 值绕过 IP 限流或污染审计日志。
+            $rawParts = explode(',', (string) $_SERVER['HTTP_X_FORWARDED_FOR']);
+            $parts = array();
+            foreach ($rawParts as $part) {
+                $part = trim($part);
+                if ($part !== '') {
+                    $parts[] = $part;
+                }
+            }
+            if (count($parts) > 0) {
+                $candidate = $parts[count($parts) - 1];
+                if (filter_var($candidate, FILTER_VALIDATE_IP) !== false) {
+                    return $candidate;
+                }
+            }
         }
-        return isset($_SERVER['REMOTE_ADDR']) ? $_SERVER['REMOTE_ADDR'] : '0.0.0.0';
+        return filter_var($remote, FILTER_VALIDATE_IP) !== false ? $remote : '0.0.0.0';
     }
 
     /**
@@ -343,7 +360,13 @@ class Http
     {
         $dir = Config::$baseDir . '/runtime';
         if (!is_dir($dir)) {
-            @mkdir($dir, 0777, true);
+            @mkdir($dir, 0750, true);
+        }
+        $file = $dir . '/app.log';
+        // 简单日志轮转：单文件超过 5MB 后归档为 app.log.1（仅保留 1 份），防止长期运行写满磁盘
+        if (is_file($file) && @filesize($file) > 5 * 1024 * 1024) {
+            @unlink($file . '.1');
+            @rename($file, $file . '.1');
         }
         $line = array(
             'time' => gmdate('Y-m-d\TH:i:s\Z'),
@@ -355,7 +378,7 @@ class Http
             $line[$key] = $value;
         }
         @file_put_contents(
-            $dir . '/app.log',
+            $file,
             json_encode($line, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) . PHP_EOL,
             FILE_APPEND | LOCK_EX
         );

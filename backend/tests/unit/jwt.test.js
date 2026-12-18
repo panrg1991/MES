@@ -62,6 +62,24 @@ describe('src/utils/jwt - Access Token', () => {
     expect(verifyAccessToken('not-a-token')).toBeNull();
     expect(verifyAccessToken('')).toBeNull();
   });
+
+  test('缺少 tokenType 的令牌验证失败', () => {
+    const legacy = jsonwebtoken.sign(
+      { ...PAYLOAD, jti: 'legacy-jti', pwdv: 'x' },
+      config.jwtSecret,
+      { algorithm: 'HS256', expiresIn: '1h' },
+    );
+    expect(verifyAccessToken(legacy)).toBeNull();
+  });
+
+  test('算法非 HS256 的令牌验证失败', () => {
+    const hs384 = jsonwebtoken.sign(
+      { ...PAYLOAD, tokenType: 'access', jti: 'jti-1' },
+      config.jwtSecret,
+      { algorithm: 'HS384', expiresIn: '1h' },
+    );
+    expect(verifyAccessToken(hs384)).toBeNull();
+  });
 });
 
 describe('src/utils/jwt - Refresh Token', () => {
@@ -116,5 +134,17 @@ describe('src/utils/jwt - signTokenPair', () => {
   test('权限为空数组时也能正常签发', () => {
     const pair = signTokenPair({ id: 3, username: 'guest' }, []);
     expect(verifyAccessToken(pair.token).permissions).toEqual([]);
+  });
+
+  test('携带 passwordHash 时令牌包含 pwdv', () => {
+    const pair = signTokenPair(
+      { id: 4, username: 'pwd-user', passwordHash: '$2a$10$hashedvalue' },
+      [],
+    );
+    const accessPayload = verifyAccessToken(pair.token);
+    const refreshPayload = verifyRefreshToken(pair.refreshToken);
+    expect(accessPayload.pwdv).toHaveLength(16);
+    expect(refreshPayload.pwdv).toBe(accessPayload.pwdv);
+    expect(accessPayload.jti).not.toBe(refreshPayload.jti);
   });
 });

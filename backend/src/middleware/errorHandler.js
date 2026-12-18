@@ -68,7 +68,7 @@ function notFoundHandler(req, res) {
 function errorHandler(err, req, res, _next) {
   // 1. Zod 校验错误
   if (err.name === 'ZodError') {
-    const errors = err.errors.map((e) => ({
+    const errors = err.issues.map((e) => ({
       field: e.path.join('.'),
       message: e.message,
     }));

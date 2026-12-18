@@ -2,11 +2,11 @@
  * 集成测试：生产工单 / 报工（P0 数据正确性回归）
  * ---------------------------------------------------------------------------
  * 覆盖本次修复的关键缺陷：
- *  ① 报工数量不得超过剩余可报数量（进度不可 > 100%）
+ *  ① 允许超计划报工，完成数量按实际累计不截断
  *  ② 同一 requestId 重复提交只累加一次（幂等）
- *  ③ 并发报工不会击穿上限
+ *  ③ 并发报工累加不丢失
  *  ④ 状态机并发流转只成功一次，且只写一条日志
- *  ⑤ 计划数量不可改到小于已报数量
+ *  ⑤ 计划数量可调整到小于已报数量（允许超计划生产）
  */
 
 const { app, request, login } = require('../helpers/api');
@@ -84,23 +84,25 @@ describe('工单报工 - 数量边界与幂等（P0）', () => {
     expect(detail.body.data.defectQty).toBe(1);
   });
 
-  test('报工数量超过剩余可报数量时返回 400，且不写库', async () => {
+  test('报工数量超过计划数量时照常累计（超计划部分计入已完成）', async () => {
     const order = await createWorkOrder(token, 5);
     await startWorkOrder(token, order.id);
 
     const res = await request(app)
       .post(`/api/production/${order.id}/reports`)
       .set(auth(token))
-      .send({ completedQty: 6, defectQty: 0 });
+      .send({ completedQty: 8, defectQty: 0 });
 
-    expect(res.status).toBe(400);
-    expect(res.body.message).toContain('超出剩余可报数量');
+    expect(res.status).toBe(201);
+    expect(res.body.data.completedQty).toBe(8);
 
     const detail = await request(app)
       .get(`/api/production/${order.id}`)
       .set(auth(token));
-    expect(detail.body.data.completedQty).toBe(0);
-    expect(detail.body.data.reports).toHaveLength(0);
+    expect(detail.body.data.completedQty).toBe(8);
+    expect(detail.body.data.quantity).toBe(5);
+    expect(detail.body.data.progress).toBe(160);
+    expect(detail.body.data.reports).toHaveLength(1);
   });
 
   test('完成数量与不良数量同时为 0 时返回 400', async () => {
@@ -162,11 +164,11 @@ describe('工单报工 - 数量边界与幂等（P0）', () => {
     expect(reused.body.message).toContain('requestId');
   });
 
-  test('并发两笔报工不能超过计划数量', async () => {
+  test('并发两笔报工均可累计，不丢失产量', async () => {
     const order = await createWorkOrder(token, 10);
     await startWorkOrder(token, order.id);
 
-    // 两笔各 6，合计 12 > 10：只允许一笔成功
+    // 两笔各 6，合计 12 > 10：允许超计划，两笔均成功并完整累计
     const [a, b] = await Promise.all([
       request(app)
         .post(`/api/production/${order.id}/reports`)
@@ -179,14 +181,14 @@ describe('工单报工 - 数量边界与幂等（P0）', () => {
     ]);
 
     const statuses = [a.status, b.status].sort();
-    expect(statuses).toEqual([201, 400]);
+    expect(statuses).toEqual([201, 201]);
 
     const detail = await request(app)
       .get(`/api/production/${order.id}`)
       .set(auth(token));
     const total = detail.body.data.completedQty + detail.body.data.defectQty;
-    expect(total).toBeLessThanOrEqual(10);
-    expect(detail.body.data.reports).toHaveLength(1);
+    expect(total).toBe(12);
+    expect(detail.body.data.reports).toHaveLength(2);
   });
 
   test('非进行中工单不允许报工', async () => {
@@ -233,7 +235,7 @@ describe('工单状态机 - 并发流转与编辑边界（P0）', () => {
     expect(detail.body.data.statusLogs).toHaveLength(1);
   });
 
-  test('计划数量不能改到小于已报数量', async () => {
+  test('计划数量可调整到小于已报数量（允许超计划生产）', async () => {
     const order = await createWorkOrder(token, 10);
     await startWorkOrder(token, order.id);
 
@@ -248,8 +250,9 @@ describe('工单状态机 - 并发流转与编辑边界（P0）', () => {
       .set(auth(token))
       .send({ quantity: 5 });
 
-    expect(res.status).toBe(400);
-    expect(res.body.message).toContain('计划数量不能小于已报数量');
+    expect(res.status).toBe(200);
+    expect(res.body.data.quantity).toBe(5);
+    expect(res.body.data.completedQty).toBe(6);
   });
 
   test('非法状态流转返回 400', async () => {

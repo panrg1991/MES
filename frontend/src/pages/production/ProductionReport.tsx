@@ -5,7 +5,7 @@
  */
 
 import { useEffect, useRef, useState } from 'react';
-import { Modal, Form, InputNumber, Input, App } from 'antd';
+import { Modal, Form, InputNumber, Input, App, Alert } from 'antd';
 import { createReport } from '@/api/production.api';
 import { useAuthStore } from '@/stores/authStore';
 
@@ -113,6 +113,12 @@ function ProductionReport({
       width={450}
     >
       <Form<ReportFormData> form={form} layout="vertical">
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="不良数量大于 0 时将自动登记不良品记录，进入隔离与评审（返工 / 报废 / 让步接收）"
+        />
         <Form.Item
           label="完成数量"
           name="completedQty"

@@ -57,7 +57,7 @@ describe('双库类型 Client 预生成（动态切换的前提）', () => {
 });
 
 describe('表结构完整性', () => {
-  test('27 张业务表全部建成', async () => {
+  test('28 张业务表全部建成', async () => {
     const rows = await prisma.$queryRawUnsafe(
       `SELECT name FROM sqlite_master
        WHERE type = 'table'
@@ -66,7 +66,7 @@ describe('表结构完整性', () => {
     );
     const tableNames = rows.map((row) => row.name);
 
-    expect(tableNames.length).toBe(27);
+    expect(tableNames.length).toBe(28);
     // 抽查各业务域的核心表（表名以 schema.prisma 的 @@map 为准）
     expect(tableNames).toEqual(
       expect.arrayContaining([
@@ -90,6 +90,7 @@ describe('表结构完整性', () => {
         'shifts',
         'personnel_schedules',
         'work_hours_records',
+        'process_data',
       ]),
     );
   });

@@ -183,9 +183,6 @@ function Login() {
               {runtimeConfig.apiBaseUrl}
             </Text>
           </Space>
-          <Text type="secondary" style={{ fontSize: 12 }}>
-            默认账号：admin / admin123
-          </Text>
         </div>
       )}
     </Card>

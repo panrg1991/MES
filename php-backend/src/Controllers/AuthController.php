@@ -43,10 +43,20 @@ class AuthController
         $body = Http::body();
         Validate::run($body, array('refreshToken' => 'required|string'));
 
-        $secret = (string) Config::get('JWT_REFRESH_SECRET', 'default-refresh-secret');
-        $decoded = Jwt::verify((string) $body['refreshToken'], $secret);
-        if ($decoded === null || !isset($decoded['userId'])) {
+        // 刷新接口限流：60 次 / 15 分钟 / IP（防止高频刷令牌拖垮数据库）
+        if (!RateLimit::allow('refresh:' . Http::clientIp(), 60, 900)) {
+            Http::fail('令牌刷新过于频繁，请稍后再试', 429);
+        }
+
+        $decoded = Auth::tokenPayload((string) $body['refreshToken'], 'refresh');
+        if ($decoded === null || empty($decoded['userId'])) {
             throw new HttpException('刷新令牌已过期或无效', 401);
+        }
+        if (empty($decoded['jti']) || !is_string($decoded['jti'])) {
+            throw new HttpException('刷新令牌已过期或无效', 401);
+        }
+        if (TokenDenylist::has($decoded['jti'])) {
+            throw new HttpException('刷新令牌已失效，请重新登录', 401);
         }
 
         $user = Auth::findUser((int) $decoded['userId']);
@@ -54,18 +64,21 @@ class AuthController
             throw new HttpException('用户不存在或已停用', 401);
         }
 
-        $permissions = Auth::permissionsFor((int) $user['id']);
-        $token = Jwt::sign(array(
-            'userId' => (int) $user['id'],
-            'username' => $user['username'],
-            'permissions' => $permissions,
-            'jti' => bin2hex(random_bytes(16)),
-        ), (string) Config::get('JWT_SECRET', 'default-jwt-secret'), Jwt::ttl(
-            (string) Config::get('JWT_EXPIRES_IN', '2h'),
-            7200
-        ));
+        // 密码版本校验：修改/重置密码后，旧 Refresh Token 立即失效
+        $tokenPwdv = isset($decoded['pwdv']) && is_string($decoded['pwdv']) ? $decoded['pwdv'] : '';
+        $currentPwdv = Jwt::passwordVersion((string) $user['passwordHash']);
+        if ($tokenPwdv === '' || $currentPwdv === '' || !hash_equals($currentPwdv, $tokenPwdv)) {
+            throw new HttpException('密码已变更，请重新登录', 401);
+        }
 
-        Http::ok(array('token' => $token), '令牌刷新成功');
+        $permissions = Auth::permissionsFor((int) $user['id']);
+        $token = Jwt::accessToken($user, $permissions);
+        $newRefreshToken = Jwt::refreshToken($user);
+
+        // 旋转 Refresh Token：旧 Refresh Token 立即加入吊销名单
+        TokenDenylist::add((string) $decoded['jti'], (int) $decoded['exp']);
+
+        Http::ok(array('token' => $token, 'refreshToken' => $newRefreshToken), '令牌刷新成功');
     }
 
     /**
@@ -75,17 +88,29 @@ class AuthController
      */
     public static function logout($params)
     {
+        // 登出限流：30 次 / 15 分钟 / IP
+        if (!RateLimit::allow('logout:' . Http::clientIp(), 30, 900)) {
+            Http::fail('操作过于频繁，请稍后再试', 429);
+        }
+
         // 携带有效的 Access Token 时加入吊销名单，使其在剩余有效期内立即失效
         $token = Auth::bearerToken();
         $revoked = $token !== '' ? Auth::revoke($token) : false;
         if ($revoked) {
-            $payload = Auth::tokenPayload($token);
+            $payload = Auth::tokenPayload($token, 'access');
             Http::log('logout', array(
                 'userId' => is_array($payload) && isset($payload['userId']) ? (int) $payload['userId'] : 0,
                 'username' => is_array($payload) && isset($payload['username'])
                     ? (string) $payload['username'] : '',
             ));
         }
+
+        // 可选：前端同时提交 Refresh Token，一并吊销，避免登出后仍可刷新令牌
+        $body = Http::body();
+        if (isset($body['refreshToken']) && is_string($body['refreshToken'])) {
+            Auth::revokeRefresh((string) $body['refreshToken']);
+        }
+
         Http::ok(null, '已退出登录');
     }
 

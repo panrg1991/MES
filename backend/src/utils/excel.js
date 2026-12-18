@@ -90,6 +90,22 @@ function normalizeColumns(columns) {
   });
 }
 
+/** 可能被表格软件识别为公式的文本前缀（含 Tab/CR 绕过形式） */
+const FORMULA_INJECTION_PATTERN = /^[=+\-@\t\r]/;
+
+/**
+ * 清洗可能触发公式注入的文本值
+ * 对以 = + - @ 或 Tab/CR 开头的字符串添加单引号前缀，保持为普通文本
+ * @param {string} value - 文本值
+ * @returns {string} 清洗后的文本值
+ */
+function sanitizeFormulaText(value) {
+  if (typeof value === 'string' && FORMULA_INJECTION_PATTERN.test(value)) {
+    return `'${value}`;
+  }
+  return value;
+}
+
 /**
  * 将原始值归一化为单元格可写入的值
  * @param {unknown} value - 原始值
@@ -108,10 +124,10 @@ function normalizeCellValue(value, column) {
 
   if (column.type === 'date') {
     const date = value instanceof Date ? value : new Date(String(value));
-    return Number.isNaN(date.getTime()) ? String(value) : date;
+    return Number.isNaN(date.getTime()) ? sanitizeFormulaText(String(value)) : date;
   }
 
-  return String(value);
+  return sanitizeFormulaText(String(value));
 }
 
 /**
@@ -273,6 +289,7 @@ module.exports = {
   DEFAULT_DATE_FORMAT,
   createHttpError,
   assertRowLimit,
+  sanitizeFormulaText,
   createWorkbookWriter,
   writeSheet,
   setDownloadHeaders,

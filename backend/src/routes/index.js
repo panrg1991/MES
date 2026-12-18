@@ -27,6 +27,7 @@ router.get('/health', async (req, res) => {
 
   const dbHealth = await checkDatabaseHealth();
   const healthy = dbHealth.connected;
+  const isProduction = config.nodeEnv === 'production';
 
   res.status(healthy ? 200 : 503).json({
     code: healthy ? 200 : 503,
@@ -38,13 +39,19 @@ router.get('/health', async (req, res) => {
         name: packageInfo.name,
         version: packageInfo.version,
         env: config.nodeEnv,
-        node: process.version,
+        // 生产环境不暴露运行时版本等指纹信息
+        node: isProduction ? undefined : process.version,
       },
       database: {
         type: config.dbType,
         connected: dbHealth.connected,
         latencyMs: dbHealth.latencyMs,
-        error: dbHealth.error,
+        // 生产环境隐藏数据库连接错误细节（可能包含主机/账号/路径）
+        error: dbHealth.error
+          ? isProduction
+            ? '数据库连接失败'
+            : dbHealth.error
+          : null,
       },
       // 安全提示：生产环境仍使用默认 JWT 密钥时为 true，前端/监控可据此告警
       insecureSecrets: hasInsecureSecrets(),
@@ -71,6 +78,11 @@ router.use('/roles', roleRoutes);
 const { authMiddleware } = require('../middleware/auth');
 const roleController = require('../controllers/role.controller');
 router.get('/permissions', authMiddleware, roleController.getAllPermissions);
+
+// ==================== 工艺数据采集模块（新增）====================
+// 外部采集系统上传的数据按设备 + 采集时间自动关联工单
+const processDataRoutes = require('./processData.routes');
+router.use('/process-data', processDataRoutes);
 
 // ==================== P1 模块路由（T06 已挂载骨架，T07~T10 填充） ====================
 

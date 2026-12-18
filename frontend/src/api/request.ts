@@ -12,7 +12,8 @@ import axios, {
 import { message } from 'antd';
 import { STORAGE_KEYS } from '@/utils/constants';
 import { resolveAppPath, runtimeConfig } from '@/config/runtime';
-import type { ApiResponse } from '@/types/api';
+import type { ApiResponse, RefreshTokenResponse } from '@/types/api';
+import { useAuthStore } from '@/stores/authStore';
 
 /** Axios 实例（基地址来自运行时配置：public/config.js > 构建期 VITE_API_BASE_URL > /api） */
 const request = axios.create({
@@ -165,18 +166,20 @@ request.interceptors.response.use(
             throw new Error('No refresh token');
           }
 
-          // 调用刷新 Token 接口
-          const refreshResponse = await axios.post<ApiResponse<{ token: string }>>(
+          // 调用刷新 Token 接口（服务端轮换 Refresh Token，需同步保存新 Refresh Token）
+          const refreshResponse = await axios.post<ApiResponse<RefreshTokenResponse>>(
             `${runtimeConfig.apiBaseUrl}/auth/refresh`,
             { refreshToken },
           );
 
-          const newToken = refreshResponse.data.data?.token;
+          const refreshed = refreshResponse.data.data;
+          const newToken = refreshed?.token;
           if (!newToken) {
             throw new Error('Failed to refresh token');
           }
 
-          localStorage.setItem(STORAGE_KEYS.TOKEN, newToken);
+          // 同步更新 Zustand 与 localStorage（Access Token + 轮换后的 Refresh Token）
+          useAuthStore.getState().updateToken(newToken, refreshed?.refreshToken);
 
           // 重放队列中的等待请求
           flushPendingRequests();

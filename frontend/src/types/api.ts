@@ -66,5 +66,7 @@ export interface RefreshTokenRequest {
  */
 export interface RefreshTokenResponse {
   token: string;
+  /** 轮换后的新 Refresh Token（旧 Refresh Token 使用后立即失效） */
+  refreshToken?: string;
 }
 

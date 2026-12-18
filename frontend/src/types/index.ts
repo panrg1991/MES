@@ -64,7 +64,15 @@ export interface Workshop {
 /**
  * 工单状态枚举
  */
-export type WorkOrderStatus = 'pending' | 'in_progress' | 'paused' | 'completed' | 'closed';
+export type WorkOrderStatus =
+  | 'pending'
+  | 'dispatched'
+  | 'in_progress'
+  | 'inspecting'
+  | 'quarantined'
+  | 'paused'
+  | 'completed'
+  | 'closed';
 
 /**
  * 工单优先级枚举
@@ -82,8 +90,14 @@ export interface WorkOrder {
   quantity: number;
   completedQty: number;
   defectQty: number;
+  scrapQty: number;
+  reworkCount: number;
   status: WorkOrderStatus;
   workshopId: number;
+  team: string;
+  workstation: string;
+  equipmentId: number | null;
+  preparedAt: string | null;
   priority: WorkOrderPriority;
   planStart: string | null;
   planEnd: string | null;
@@ -93,6 +107,7 @@ export interface WorkOrder {
   createdAt: string;
   updatedAt: string;
   workshop?: Workshop;
+  equipment?: { id: number; code: string; name: string; status: string };
 }
 
 /**
@@ -926,5 +941,59 @@ export interface TraceChain {
  */
 export interface TraceabilityResult {
   entries: TraceChain[];
+}
+
+// ==================== 工艺数据采集模块 ====================
+
+/** 工艺数据状态 */
+export type ProcessDataStatus = 'normal' | 'abnormal';
+
+/** 工艺参数定义（名称 / 单位 / 正常范围） */
+export interface ProcessParamDefinition {
+  key: string;
+  name: string;
+  unit: string;
+  decimals: number;
+  normalMin: number;
+  normalMax: number;
+  mockMin?: number;
+  mockMax?: number;
+}
+
+/** 工艺数据采集记录（外部采集系统上传，按设备+采集时间关联工单） */
+export interface ProcessDataRecord {
+  id: number;
+  equipmentId: number | null;
+  equipmentCode: string;
+  workOrderId: number | null;
+  workOrderNo: string;
+  collectedAt: string;
+  workpieceNo: string;
+  dataStatus: ProcessDataStatus;
+  params: Record<string, number>;
+  source: string;
+  remark: string;
+  createdAt: string;
+  updatedAt: string;
+  /** 是否已关联工单 */
+  linked: boolean;
+  equipment?: { id: number; code: string; name: string; status?: string } | null;
+  workOrder?: {
+    id: number;
+    orderNo: string;
+    productName: string;
+    productCode: string;
+    status?: WorkOrderStatus;
+  } | null;
+}
+
+/** 工艺数据汇总统计 */
+export interface ProcessDataStats {
+  total: number;
+  linked: number;
+  unlinked: number;
+  abnormal: number;
+  normal: number;
+  equipmentCount: number;
 }
 

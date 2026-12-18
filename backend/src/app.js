@@ -33,7 +33,7 @@ app.use(helmet());
 /**
  * CORS 允许来源判断
  * - 无 Origin（同源请求 / curl / 服务端调用）：放行
- * - 配置为 '*' 或命中白名单：放行
+ * - 命中白名单：放行（仅回显白名单内的 Origin）
  * - 其他：不返回 CORS 头（由浏览器拦截，不抛 500，避免影响其他正常请求）
  * @param {string|undefined} origin 请求来源
  * @param {(err: Error|null, allow?: boolean) => void} callback 回调
@@ -42,17 +42,21 @@ function corsOriginMatcher(origin, callback) {
   if (!origin) {
     return callback(null, true);
   }
-  if (config.corsOrigins.includes('*') || config.corsOrigins.includes(origin)) {
+  if (config.corsOrigins.includes(origin)) {
     return callback(null, true);
   }
   return callback(null, false);
 }
 
 // CORS：跨域资源共享（支持前后端分机/分端口独立部署）
+// 安全说明：
+//   · 认证使用 Authorization Bearer Token，不依赖 Cookie，因此关闭 credentials；
+//   · CORS_ORIGIN=* 时使用字面量 `*`，绝不把任意 Origin 反射并搭配凭据放行。
+const allowAllOrigins = config.corsOrigins.includes('*');
 app.use(
   cors({
-    origin: corsOriginMatcher,
-    credentials: true,
+    origin: allowAllOrigins ? '*' : corsOriginMatcher,
+    credentials: false,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
     exposedHeaders: ['Content-Disposition'], // 导出文件名需要前端读取

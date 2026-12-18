@@ -268,7 +268,7 @@ function parsePrismaSchema(text) {
 
 const { models: prismaModels, modelNames } = parsePrismaSchema(schemaText);
 
-check(modelNames.length === 27, 'Prisma Schema', `model 数量：${modelNames.length}（期望 27）`);
+check(modelNames.length === 28, 'Prisma Schema', `model 数量：${modelNames.length}（期望 28）`);
 
 // ---------------------------------------------------------------------------
 // 2. 解析 SQL：CREATE TABLE / 外键 / INSERT
@@ -338,7 +338,7 @@ while (ctMatch !== null) {
   ctMatch = createTableRegex.exec(sql);
 }
 
-assertEqual(ddlOrder.length, 27, 'DDL 结构', 'CREATE TABLE 数量');
+assertEqual(ddlOrder.length, 28, 'DDL 结构', 'CREATE TABLE 数量');
 
 // 2.1 表名与 Prisma @@map 一一对应
 const prismaTableNames = Object.values(prismaModels).map((m) => m.table);
@@ -528,6 +528,8 @@ const CASCADE_ON_DELETE = {
   'fk_equipment_workshopId': 'SET NULL',
   'fk_production_reports_operatorId': 'SET NULL',
   'fk_permissions_parentId': 'SET NULL',
+  'fk_process_data_equipmentId': 'SET NULL',
+  'fk_process_data_workOrderId': 'SET NULL',
 };
 
 let fkTotal = 0;
@@ -645,7 +647,7 @@ while (insMatch !== null) {
   insMatch = insertValuesRegex.exec(sql);
 }
 
-assertEqual(insertStats['permissions'] || 0, 109, '种子数据', 'permissions 插入行数');
+assertEqual(insertStats['permissions'] || 0, 112, '种子数据', 'permissions 插入行数');
 assertEqual(insertStats['roles'] || 0, 3, '种子数据', 'roles 插入行数');
 assertEqual(insertStats['users'] || 0, 2, '种子数据', 'users 插入行数');
 assertEqual(insertStats['workshops'] || 0, 1, '种子数据', 'workshops 插入行数');
@@ -667,7 +669,7 @@ const defEnd = seedText.indexOf('async function main()');
 const permissionDefBody = defStart >= 0 && defEnd > defStart ? seedText.slice(defStart, defEnd) : '';
 const seedPermissionCodes = [...permissionDefBody.matchAll(/code:\s*'([^']+)'/g)].map((m) => m[1]);
 const sqlPermissionCodes = [...rawSql.matchAll(/^\s+\('([^']+)',\s*'([a-z:]+)',\s*'(menu|button)'/gm)].map((m) => m[2]);
-assertEqual(sqlPermissionCodes.length, 109, '种子数据', 'SQL 中解析出的权限条目数');
+assertEqual(sqlPermissionCodes.length, 112, '种子数据', 'SQL 中解析出的权限条目数');
 assertEqual(seedPermissionCodes.length, sqlPermissionCodes.length, '种子数据', 'seed.js 权限数与 SQL 权限数一致');
 const seedSet = new Set(seedPermissionCodes);
 const sqlSet = new Set(sqlPermissionCodes);
@@ -681,7 +683,7 @@ const mappingStart = rawSql.indexOf('UPDATE `permissions` AS `p`');
 const mappingEnd = rawSql.indexOf('SET `p`.`parentId`');
 const mappingBody = mappingStart >= 0 && mappingEnd > mappingStart ? rawSql.slice(mappingStart, mappingEnd) : '';
 const mappingCount = (mappingBody.match(/SELECT\s+'/g) || []).length;
-assertEqual(mappingCount, 101, '种子数据', '权限父子映射条目数');
+assertEqual(mappingCount, 104, '种子数据', '权限父子映射条目数');
 
 // 角色 / 用户 / 车间 / 设备编码
 ['system:admin', 'production:operator', 'viewer'].forEach((code) => {

@@ -110,6 +110,16 @@ describe('authStore - 部分更新', () => {
     expect(localStorage.getItem(STORAGE_KEYS.TOKEN)).toBe('new-token');
   });
 
+  it('updateToken 传入新 Refresh Token 时同步轮换', () => {
+    useAuthStore.getState().updateToken('new-token', 'new-refresh');
+
+    const state = useAuthStore.getState();
+    expect(state.token).toBe('new-token');
+    expect(state.refreshToken).toBe('new-refresh');
+    expect(localStorage.getItem(STORAGE_KEYS.TOKEN)).toBe('new-token');
+    expect(localStorage.getItem(STORAGE_KEYS.REFRESH_TOKEN)).toBe('new-refresh');
+  });
+
   it('updateUser 仅替换用户信息', () => {
     const nextUser: UserInfo = { ...MOCK_USER, name: '新姓名' };
     useAuthStore.getState().updateUser(nextUser);

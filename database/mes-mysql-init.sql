@@ -1,5 +1,5 @@
 -- =============================================================================
--- MES 车间制造执行系统 —— MySQL 初始化脚本（建库 + 27 张表 DDL + 默认种子数据）
+-- MES 车间制造执行系统 —— MySQL 初始化脚本（建库 + 28 张表 DDL + 默认种子数据）
 -- =============================================================================
 -- 文件名称：mes-mysql-init.sql
 -- 适用版本：MySQL 8.0+（同时兼容 MariaDB 10.3+，本脚本未使用 MySQL 8 专属语法）
@@ -7,20 +7,19 @@
 -- 存储引擎：InnoDB（支持事务与外键）
 --
 -- 【数据来源（权威）】
---   1) 表结构：backend/prisma/schema.prisma —— 共 27 个 model（P0 19 张 + P1 8 张）
---   2) 种子数据：backend/prisma/seed.js —— 109 项权限 / 3 个角色 / 2 个账号 / 1 个车间 / 5 台设备
+--   1) 表结构：backend/prisma/schema.prisma —— 共 28 个 model（P0 19 张 + P1 8 张 + 工艺数据扩展 1 张）
+--   2) 种子数据：backend/prisma/seed.js —— 112 项权限 / 3 个角色 / 2 个账号 / 1 个车间 / 5 台设备
 --   3) 参考库　：backend/prisma/dev.db（仅用于核对，已剔除 QA / E2E / test 等测试脏数据）
 --
 -- 【默认种子数据清单】
---   permissions        109 行（P0 59 项 + P1 50 项；P1 的 50 项 = 14 菜单 + 36 按钮）
---                      全库合计 30 个菜单权限 + 79 个按钮权限
+--   permissions        112 行（P0 59 项 + P1 50 项 + 工艺数据扩展 3 项；共 31 个菜单 + 81 个按钮）
 --   roles                3 行（system:admin / production:operator / viewer）
---   role_permissions   150 行（管理员 109 + 操作员 18 + 只读 23）
+--   role_permissions   156 行（管理员 112 + 操作员 20 + 只读 24）
 --   users                2 行（admin / operator，bcrypt 哈希密码）
 --   user_roles           2 行（admin→系统管理员，operator→生产操作员）
 --   workshops            1 行（WS-001 一号车间）
 --   equipment            5 行（EQ-001 ~ EQ-005）
---   其余 20 张业务表保持空表（不写入任何演示/测试数据，见文末「空表说明」）
+--   其余 21 张业务表保持空表（不写入任何演示/测试数据，见文末「空表说明」）
 --
 -- 【Prisma 类型 → MySQL 类型映射】
 --   String   → VARCHAR(n)（长文本用 TEXT）
@@ -203,8 +202,14 @@ CREATE TABLE IF NOT EXISTS `work_orders` (
   `quantity`     BIGINT       NOT NULL                             COMMENT '计划数量',
   `completedQty` BIGINT       NOT NULL DEFAULT 0                   COMMENT '已完成数量',
   `defectQty`    BIGINT       NOT NULL DEFAULT 0                   COMMENT '不良数量',
-  `status`       VARCHAR(20)  NOT NULL DEFAULT 'pending'           COMMENT '状态：pending=待生产，in_progress=生产中，paused=暂停，completed=已完成，closed=已关闭',
+  `scrapQty`     BIGINT       NOT NULL DEFAULT 0                   COMMENT '登记报废数量',
+  `reworkCount`  INT          NOT NULL DEFAULT 0                   COMMENT '返工次数',
+  `status`       VARCHAR(20)  NOT NULL DEFAULT 'pending'           COMMENT '状态：pending=待派工，dispatched=已派工，in_progress=工序执行中，inspecting=待检验，quarantined=隔离评审，paused=暂停，completed=合格完工，closed=已关闭',
   `workshopId`   BIGINT       NULL     DEFAULT NULL                COMMENT '所属车间 ID',
+  `team`         VARCHAR(100) NOT NULL DEFAULT ''                  COMMENT '派工班组',
+  `workstation`  VARCHAR(100) NOT NULL DEFAULT ''                  COMMENT '派工工位',
+  `equipmentId`  BIGINT       NULL     DEFAULT NULL                COMMENT '派工设备 ID',
+  `preparedAt`   DATETIME     NULL     DEFAULT NULL                COMMENT '开工准备确认时间',
   `priority`     VARCHAR(20)  NOT NULL DEFAULT 'medium'            COMMENT '优先级：low / medium / high / urgent',
   `planStart`    DATETIME     NULL     DEFAULT NULL                COMMENT '计划开始时间',
   `planEnd`      DATETIME     NULL     DEFAULT NULL                COMMENT '计划结束时间',
@@ -216,6 +221,7 @@ CREATE TABLE IF NOT EXISTS `work_orders` (
   PRIMARY KEY (`id`),
   UNIQUE KEY `uk_work_orders_orderNo` (`orderNo`),
   KEY `idx_work_orders_workshopId` (`workshopId`),
+  KEY `idx_work_orders_equipmentId` (`equipmentId`),
   KEY `idx_work_orders_status_createdAt` (`status`, `createdAt`),
   KEY `idx_work_orders_productCode` (`productCode`),
   CONSTRAINT `fk_work_orders_workshopId`
@@ -682,11 +688,40 @@ CREATE TABLE IF NOT EXISTS `work_hours_records` (
     ON DELETE SET NULL ON UPDATE CASCADE
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='工时记录表（P1）';
 
+-- 6.4 工艺数据采集表（外部采集系统上传，无工单号，按设备 + 采集时间自动关联工单）
+CREATE TABLE IF NOT EXISTS `process_data` (
+  `id`            BIGINT       NOT NULL AUTO_INCREMENT              COMMENT '主键 ID',
+  `equipmentId`   BIGINT       NULL     DEFAULT NULL                COMMENT '设备 ID（按上传设备编码匹配设备台账）',
+  `equipmentCode` VARCHAR(100) NOT NULL                             COMMENT '设备编码',
+  `workOrderId`   BIGINT       NULL     DEFAULT NULL                COMMENT '关联工单 ID（按设备与采集时间自动匹配）',
+  `workOrderNo`   VARCHAR(100) NOT NULL DEFAULT ''                  COMMENT '关联工单号快照',
+  `collectedAt`   DATETIME     NOT NULL                             COMMENT '采集时间（设备侧时间）',
+  `workpieceNo`   VARCHAR(100) NOT NULL DEFAULT ''                  COMMENT '工件编号（单件追溯标识）',
+  `dataStatus`    VARCHAR(20)  NOT NULL DEFAULT 'normal'            COMMENT '数据状态：normal=正常，abnormal=异常',
+  `processParams` TEXT         NOT NULL                             COMMENT '工艺参数 JSON（参数key → 数值）',
+  `source`        VARCHAR(50)  NOT NULL DEFAULT 'external'          COMMENT '数据来源：external/mock/manual',
+  `remark`        VARCHAR(500) NOT NULL DEFAULT ''                  COMMENT '备注',
+  `createdAt`     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP   COMMENT '创建时间',
+  `updatedAt`     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_process_data_equipmentId_collectedAt` (`equipmentId`, `collectedAt`),
+  KEY `idx_process_data_workOrderId` (`workOrderId`),
+  KEY `idx_process_data_collectedAt` (`collectedAt`),
+  KEY `idx_process_data_workpieceNo` (`workpieceNo`),
+  KEY `idx_process_data_dataStatus` (`dataStatus`),
+  CONSTRAINT `fk_process_data_equipmentId`
+    FOREIGN KEY (`equipmentId`) REFERENCES `equipment` (`id`)
+    ON DELETE SET NULL ON UPDATE CASCADE,
+  CONSTRAINT `fk_process_data_workOrderId`
+    FOREIGN KEY (`workOrderId`) REFERENCES `work_orders` (`id`)
+    ON DELETE SET NULL ON UPDATE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='工艺数据采集表（外部采集数据按设备+采集时间关联工单）';
+
 -- =============================================================================
 -- 7. 默认种子数据（与 backend/prisma/seed.js 完全对齐）
 -- =============================================================================
 
--- 7.1 权限数据：109 项（P0 59 + P1 50；共 30 个菜单 + 79 个按钮）
+-- 7.1 权限数据：112 项（P0 59 + P1 50 + 工艺数据扩展 3；共 31 个菜单 + 81 个按钮）
 --     说明：按 seed.js 定义顺序插入，父级一定先于子级出现；parentId 先置 NULL，
 --           随后由 7.2 段按 parentCode 统一回填，避免因自增 ID 变动导致权限树断链。
 INSERT IGNORE INTO `permissions` (`name`, `code`, `type`, `path`, `sort`) VALUES
@@ -744,6 +779,10 @@ INSERT IGNORE INTO `permissions` (`name`, `code`, `type`, `path`, `sort`) VALUES
   -- 质量追溯（P1-04，2 项）
   ('质量追溯', 'quality:traceability', 'menu', '/quality/traceability', 3),
   ('查看追溯', 'quality:traceability:view', 'button', '', 1),
+  -- 工艺数据采集（3 项：1 菜单 + 2 按钮）
+  ('工艺数据', 'quality:process', 'menu', '/quality/process-data', 4),
+  ('查看工艺数据', 'quality:process:view', 'button', '', 1),
+  ('上传工艺数据', 'quality:process:upload', 'button', '', 2),
   -- 物料管理（P0）
   ('物料管理', 'material', 'menu', '/material/items', 5),
   ('物料主数据', 'material:items', 'menu', '/material/items', 1),
@@ -814,7 +853,7 @@ INSERT IGNORE INTO `permissions` (`name`, `code`, `type`, `path`, `sort`) VALUES
   ('编辑工时', 'personnel:workhours:edit', 'button', '', 3),
   ('导出工时', 'personnel:workhours:export', 'button', '', 4);
 
--- 7.2 回填权限父子关系（101 条子级：childCode → parentCode）
+-- 7.2 回填权限父子关系（104 条子级：childCode → parentCode）
 UPDATE `permissions` AS `p`
   JOIN (
         SELECT 'dashboard:view'                  AS `childCode`, 'dashboard'                AS `parentCode`
@@ -859,6 +898,9 @@ UPDATE `permissions` AS `p`
   UNION ALL SELECT 'quality:defect:delete'       , 'quality:defect'
   UNION ALL SELECT 'quality:traceability'        , 'quality'
   UNION ALL SELECT 'quality:traceability:view'   , 'quality:traceability'
+  UNION ALL SELECT 'quality:process'             , 'quality'
+  UNION ALL SELECT 'quality:process:view'        , 'quality:process'
+  UNION ALL SELECT 'quality:process:upload'      , 'quality:process'
   UNION ALL SELECT 'material:items'              , 'material'
   UNION ALL SELECT 'material:items:view'         , 'material:items'
   UNION ALL SELECT 'material:items:create'       , 'material:items'
@@ -929,14 +971,14 @@ INSERT IGNORE INTO `roles` (`name`, `code`, `description`, `status`) VALUES
   ('只读用户',   'viewer',               '仅查看权限，不可操作',         1);
 
 -- 7.4 角色-权限关联
---     (1) 系统管理员：全部 109 项权限
+--     (1) 系统管理员：全部 112 项权限
 INSERT IGNORE INTO `role_permissions` (`roleId`, `permissionId`)
 SELECT `r`.`id`, `p`.`id`
 FROM `roles` AS `r`
 CROSS JOIN `permissions` AS `p`
 WHERE `r`.`code` = 'system:admin';
 
---     (2) 生产操作员：18 项（PRD §5.9：看板 + 工单查看/报工 + P1 排程/维保/故障/追溯/排班/工时）
+--     (2) 生产操作员：20 项（PRD §5.9：看板 + 工单查看/报工 + P1 排程/维保/故障/追溯/工艺数据查看/排班/工时）
 INSERT IGNORE INTO `role_permissions` (`roleId`, `permissionId`)
 SELECT `r`.`id`, `p`.`id`
 FROM `roles` AS `r`
@@ -958,12 +1000,14 @@ WHERE `r`.`code` = 'production:operator'
     'equipment:breakdown:view',
     'quality:traceability',
     'quality:traceability:view',
+    'quality:process',
+    'quality:process:view',
     'personnel:schedule:view',
     'personnel:workhours:create',
     'personnel:workhours:view'
   );
 
---     (3) 只读用户：全部 *:view 权限（23 项，不含任何 create/edit/delete/export）
+--     (3) 只读用户：全部 *:view 权限（24 项，不含任何 create/edit/delete/export）
 INSERT IGNORE INTO `role_permissions` (`roleId`, `permissionId`)
 SELECT `r`.`id`, `p`.`id`
 FROM `roles` AS `r`
@@ -1022,22 +1066,23 @@ VALUES
 --    shifts                    班次定义（P1）
 --    personnel_schedules       人员排班（P1）
 --    work_hours_records        工时记录（P1）
+--    process_data              工艺数据采集（外部采集数据，按设备+采集时间关联工单）
 -- =============================================================================
 
 -- =============================================================================
 -- 9. 导入校验（可选执行：逐项核对「实际值」与「期望值」是否一致）
 -- =============================================================================
-SELECT '数据表总数'      AS `校验项`, (SELECT COUNT(*) FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_TYPE` = 'BASE TABLE') AS `实际值`, 27  AS `期望值`
-UNION ALL SELECT '权限总数',       (SELECT COUNT(*) FROM `permissions`),      109
+SELECT '数据表总数'      AS `校验项`, (SELECT COUNT(*) FROM `information_schema`.`TABLES` WHERE `TABLE_SCHEMA` = DATABASE() AND `TABLE_TYPE` = 'BASE TABLE') AS `实际值`, 28  AS `期望值`
+UNION ALL SELECT '权限总数',       (SELECT COUNT(*) FROM `permissions`),      112
 UNION ALL SELECT '顶级菜单数',     (SELECT COUNT(*) FROM `permissions` WHERE `parentId` IS NULL), 8
-UNION ALL SELECT '菜单权限数',     (SELECT COUNT(*) FROM `permissions` WHERE `type` = 'menu'),   30
-UNION ALL SELECT '按钮权限数',     (SELECT COUNT(*) FROM `permissions` WHERE `type` = 'button'), 79
+UNION ALL SELECT '菜单权限数',     (SELECT COUNT(*) FROM `permissions` WHERE `type` = 'menu'),   31
+UNION ALL SELECT '按钮权限数',     (SELECT COUNT(*) FROM `permissions` WHERE `type` = 'button'), 81
 UNION ALL SELECT '孤儿按钮（应为0）', (SELECT COUNT(*) FROM `permissions` WHERE `type` = 'button' AND `parentId` IS NULL), 0
 UNION ALL SELECT '角色数',         (SELECT COUNT(*) FROM `roles`),             3
-UNION ALL SELECT '角色权限关联数', (SELECT COUNT(*) FROM `role_permissions`),  150
-UNION ALL SELECT '管理员权限数',   (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'system:admin'), 109
-UNION ALL SELECT '操作员权限数',   (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'production:operator'), 18
-UNION ALL SELECT '只读用户权限数', (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'viewer'), 23
+UNION ALL SELECT '角色权限关联数', (SELECT COUNT(*) FROM `role_permissions`),  156
+UNION ALL SELECT '管理员权限数',   (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'system:admin'), 112
+UNION ALL SELECT '操作员权限数',   (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'production:operator'), 20
+UNION ALL SELECT '只读用户权限数', (SELECT COUNT(*) FROM `role_permissions` `rp` JOIN `roles` `r` ON `r`.`id` = `rp`.`roleId` WHERE `r`.`code` = 'viewer'), 24
 UNION ALL SELECT '用户数',         (SELECT COUNT(*) FROM `users`),             2
 UNION ALL SELECT '用户角色关联数', (SELECT COUNT(*) FROM `user_roles`),        2
 UNION ALL SELECT '车间数',         (SELECT COUNT(*) FROM `workshops`),         1
@@ -1053,6 +1098,7 @@ UNION ALL SELECT '业务表空表数',   (
   + (SELECT COUNT(*) FROM `inventory`) + (SELECT COUNT(*) FROM `inventory_transactions`)
   + (SELECT COUNT(*) FROM `material_batches`) + (SELECT COUNT(*) FROM `shifts`)
   + (SELECT COUNT(*) FROM `personnel_schedules`) + (SELECT COUNT(*) FROM `work_hours_records`)
+  + (SELECT COUNT(*) FROM `process_data`)
 ), 0;
 
 -- 9.1 查看全部表清单与中文注释

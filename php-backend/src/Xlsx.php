@@ -195,7 +195,20 @@ class Xlsx
     private static function stringCell($ref, $value)
     {
         return '<c r="' . $ref . '" t="inlineStr"><is><t xml:space="preserve">'
-            . self::escape($value) . '</t></is></c>';
+            . self::escape(self::sanitizeFormulaText((string) $value)) . '</t></is></c>';
+    }
+
+    /**
+     * 清洗可能触发公式注入的文本值（以 = + - @ 或 Tab/CR 开头时加单引号前缀）
+     * @param string $value 文本值
+     * @return string 清洗后的文本值
+     */
+    private static function sanitizeFormulaText($value)
+    {
+        if ($value !== '' && preg_match('/^[=+\-@\t\r]/', $value) === 1) {
+            return "'" . $value;
+        }
+        return $value;
     }
 
     /**

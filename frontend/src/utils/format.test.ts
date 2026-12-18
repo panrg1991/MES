@@ -92,12 +92,24 @@ describe('formatPercent / formatProgress', () => {
 describe('状态标签映射', () => {
   it('返回已登记状态的文案与颜色', () => {
     expect(getWorkOrderStatusInfo('pending')).toEqual({
-      label: '待开始',
+      label: '待派工',
       color: 'default',
     });
+    expect(getWorkOrderStatusInfo('dispatched')).toEqual({
+      label: '已派工',
+      color: 'blue',
+    });
     expect(getWorkOrderStatusInfo('in_progress')).toEqual({
-      label: '进行中',
+      label: '工序执行',
       color: 'processing',
+    });
+    expect(getWorkOrderStatusInfo('inspecting')).toEqual({
+      label: '待检验',
+      color: 'cyan',
+    });
+    expect(getWorkOrderStatusInfo('quarantined')).toEqual({
+      label: '隔离评审',
+      color: 'warning',
     });
     expect(getWorkOrderPriorityInfo('urgent')).toEqual({
       label: '紧急',

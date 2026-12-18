@@ -1,9 +1,11 @@
 /**
  * MES 系统 - JWT 认证中间件
- * 功能：从 Authorization 头提取 Token → 验证 → 注入 req.user
+ * 功能：从 Authorization 头提取 Token → 验证 → 实时校验账号状态/密码版本/权限 → 注入 req.user
  */
 
 const { verifyAccessToken } = require('../utils/jwt');
+const { isTokenRevoked } = require('../utils/tokenDenylist');
+const authService = require('../services/auth.service');
 const { sendUnauthorized } = require('../utils/response');
 const { logger } = require('../utils/logger');
 
@@ -14,11 +16,12 @@ function requestPath(req) {
 
 /**
  * JWT 认证中间件
- * 验证 Authorization 头中的 Bearer Token
+ * 验证 Authorization 头中的 Bearer Token；账号状态与权限以数据库为准，
+ * 保证停用/删除账号、修改密码、回收权限、登出后旧 Token 立即失效。
  * 成功：req.user = { userId, username, permissions }
  * 失败：返回 401
  */
-function authMiddleware(req, res, next) {
+async function authMiddleware(req, res, next) {
   const authHeader = req.headers.authorization;
 
   if (!authHeader) {
@@ -44,7 +47,7 @@ function authMiddleware(req, res, next) {
   const token = parts[1];
   const decoded = verifyAccessToken(token);
 
-  if (!decoded) {
+  if (!decoded || !decoded.jti || !decoded.pwdv) {
     logger.warn('auth_invalid_token', {
       requestId: req.id,
       method: req.method,
@@ -53,14 +56,34 @@ function authMiddleware(req, res, next) {
     return sendUnauthorized(res, '认证令牌已过期或无效');
   }
 
-  // 注入用户信息到请求对象
-  req.user = {
-    userId: decoded.userId,
-    username: decoded.username,
-    permissions: decoded.permissions || [],
-  };
+  if (isTokenRevoked(decoded.jti)) {
+    logger.warn('auth_token_revoked', {
+      requestId: req.id,
+      userId: decoded.userId,
+      method: req.method,
+      path: requestPath(req),
+    });
+    return sendUnauthorized(res, '认证令牌已失效，请重新登录');
+  }
 
-  next();
+  try {
+    const currentUser = await authService.resolveActiveUser(decoded.userId, decoded.pwdv);
+    if (!currentUser) {
+      logger.warn('auth_user_inactive', {
+        requestId: req.id,
+        userId: decoded.userId,
+        method: req.method,
+        path: requestPath(req),
+      });
+      return sendUnauthorized(res, '认证令牌已失效，请重新登录');
+    }
+
+    // 注入实时用户信息到请求对象
+    req.user = currentUser;
+    return next();
+  } catch (error) {
+    return next(error);
+  }
 }
 
 /**
